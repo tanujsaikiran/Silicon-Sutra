@@ -401,6 +401,33 @@ class CreativeQualityTests(unittest.TestCase):
         self.assertEqual(diversity["status"], "warn")
         self.assertEqual(diversity["issues"][0]["scene_id"], "s2")
 
+    def test_creative_report_flags_explicit_core_subject_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = {
+                "id": "test-project",
+                "format": "reel",
+                "scenes": [
+                    {
+                        "scene_id": "s1",
+                        "visual_type": "stock_video",
+                        "visual": {
+                            "selected": {
+                                "asset_id": "unrelated-video",
+                                "kind": "video",
+                                "score": {"total": 82, "subject_match": False},
+                            }
+                        },
+                    }
+                ],
+            }
+            with patch.object(qa.store, "project_dir", return_value=Path(directory)):
+                report = qa._creative_report(project, Path(directory) / "missing.mp4")
+
+        relevance = next(check for check in report["checks"] if check["id"] == "visual_relevance")
+        self.assertEqual(relevance["status"], "warn")
+        self.assertEqual(relevance["issues"][0]["code"], "creative_subject_mismatch")
+        self.assertEqual(relevance["issues"][0]["scene_id"], "s1")
+
     def test_creative_report_detects_repetition_across_non_adjacent_scenes(self):
         with tempfile.TemporaryDirectory() as directory:
             project = {

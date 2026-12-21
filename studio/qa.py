@@ -300,13 +300,30 @@ def _creative_report(project: dict[str, Any], final_path: Path) -> dict[str, Any
     weak_visuals: list[dict[str, Any]] = []
     for scene in scenes:
         selected = ((scene.get("visual") or {}).get("selected") or {})
-        score = (selected.get("score") or {}).get("total")
+        score_data = selected.get("score") or {}
+        subject_mismatch = (
+            score_data.get("subject_match") is False
+            and selected.get("kind") != "graphic"
+            and str(scene.get("visual_type") or "stock_video") not in {"chart", "map", "motion_graphic", "illustration"}
+        )
+        if subject_mismatch:
+            sid = str(scene.get("scene_id") or "?")
+            weak_visuals.append(
+                _issue(
+                    "creative_visuals",
+                    "creative_subject_mismatch",
+                    WARN,
+                    f"{sid}: selected visual has no matching core subject terms; review or replace it.",
+                    sid,
+                )
+            )
+        score = score_data.get("total")
         if score is not None:
             try:
                 value = float(score)
             except (TypeError, ValueError):
                 continue
-            if value < 60:
+            if value < 60 and not subject_mismatch:
                 sid = str(scene.get("scene_id") or "?")
                 weak_visuals.append(
                     _issue("creative_visuals", "creative_low_relevance", WARN, f"{sid}: visual relevance score is {value:.0f}/100.", sid)
