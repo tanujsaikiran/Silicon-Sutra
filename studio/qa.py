@@ -12,8 +12,11 @@ import math
 import re
 import subprocess
 import time
+from io import BytesIO
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 from studio import store
 from studio.util import now_iso, probe
@@ -118,6 +121,57 @@ def _volume_stats(final: Path) -> dict[str, float]:
         if match:
             stats[key] = float(match.group(1))
     return stats
+
+
+def _caption_region_stats(frame: Image.Image, caption_y_fraction: float) -> dict[str, float]:
+    gray = frame.convert("L")
+    width, height = gray.size
+    left, right = int(width * 0.12), int(width * 0.88)
+    top = max(0, int(height * caption_y_fraction) - int(height * 0.045))
+    bottom = min(height, int(height * caption_y_fraction) + int(height * 0.035))
+    histogram = gray.crop((left, top, right, bottom)).histogram()
+    total = sum(histogram)
+    if not total:
+        return {}
+    target = int(total * 0.90)
+    cumulative = 0
+    percentile_90 = 0
+    for level, count in enumerate(histogram):
+        cumulative += count
+        if cumulative >= target:
+            percentile_90 = level
+            break
+    bright_ratio = sum(histogram[185:]) / total
+    return {
+        "p90_luma": float(percentile_90),
+        "bright_ratio": bright_ratio,
+    }
+
+
+def _sample_caption_region(
+    video: Path,
+    moment: float,
+    caption_y_fraction: float,
+) -> tuple[dict[str, float], str]:
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", f"{max(0.0, moment):.3f}",
+                "-i", str(video), "-frames:v", "1", "-vf", "scale=320:-1",
+                "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {}, str(exc)
+    if result.returncode != 0:
+        return {}, result.stderr.decode("utf-8", errors="replace")[-200:]
+    try:
+        with Image.open(BytesIO(result.stdout)) as frame:
+            return _caption_region_stats(frame, caption_y_fraction), ""
+    except (OSError, ValueError) as exc:
+        return {}, f"Could not decode sampled frame: {exc}"
 
 
 def _loudness(final: Path) -> dict[str, float]:
@@ -346,6 +400,62 @@ def _creative_report(project: dict[str, Any], final_path: Path) -> dict[str, Any
         caption_issues,
     )
 
+    contrast_issues: list[dict[str, Any]] = []
+    contrast_errors: list[str] = []
+    contrast_samples = 0
+    canvas_height = 1920 if portrait else 1080
+    default_caption_y = 0.80 if portrait else 0.92
+    for scene in scenes:
+        part = scene.get("render") or {}
+        part_path = store.project_file(project["id"], part.get("part")) if part.get("part") else None
+        if part_path is None or not part_path.is_file():
+            continue
+        try:
+            caption_y_fraction = float(part.get("caption_y") or canvas_height * default_caption_y) / canvas_height
+            duration = float(part.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            caption_y_fraction = default_caption_y
+            duration = 0.0
+        if not 0.0 < caption_y_fraction < 1.0:
+            caption_y_fraction = default_caption_y
+        moment = max(0.0, min(duration * 0.55, max(0.0, duration - 0.15)))
+        metrics, error = _sample_caption_region(part_path, moment, caption_y_fraction)
+        if error:
+            contrast_errors.append(f"{scene.get('scene_id') or '?'}: {error}")
+            continue
+        if not metrics:
+            continue
+        contrast_samples += 1
+        if metrics["p90_luma"] >= 190 and metrics["bright_ratio"] >= 0.18:
+            sid = str(scene.get("scene_id") or "?")
+            contrast_issues.append(
+                _issue(
+                    "creative_captions",
+                    "creative_caption_background",
+                    WARN,
+                    f"{sid}: sampled subtitle background is bright (90th-percentile luma {metrics['p90_luma']:.0f}); review text contrast.",
+                    sid,
+                )
+            )
+    contrast_issues.extend(
+        _issue(
+            "creative_captions",
+            "creative_caption_sample_failed",
+            WARN,
+            f"Subtitle contrast could not be sampled: {detail}",
+        )
+        for detail in contrast_errors
+    )
+    add(
+        "caption_contrast",
+        "Rendered subtitle contrast",
+        _status(contrast_issues) if contrast_samples or contrast_errors else "skip",
+        f"{len(contrast_issues)} subtitle contrast issue(s) across {contrast_samples} sampled scene(s)"
+        if contrast_issues
+        else (f"Sampled {contrast_samples} subtitle region(s); no bright-background risk detected" if contrast_samples else "No rendered scene frames available to sample"),
+        contrast_issues,
+    )
+
     audio_mix = render.get("audio_mix") or {}
     music_path = project_dir / "render" / "work" / "music.wav"
     if audio_mix.get("music_enabled") is False or not music_path.exists():
@@ -357,7 +467,7 @@ def _creative_report(project: dict[str, Any], final_path: Path) -> dict[str, Any
         except (TypeError, ValueError):
             gain = 0.11
         voice_means: list[float] = []
-        for scene in scenes[:3]:
+        for scene in scenes:
             voice = scene.get("voice") or {}
             voice_path = store.project_file(project["id"], voice.get("path")) if voice.get("path") else None
             if voice_path is None or not voice_path.exists():

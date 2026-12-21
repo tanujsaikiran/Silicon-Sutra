@@ -5,8 +5,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import HTTPException
+from PIL import Image, ImageDraw
 
-from studio import jobs, qa, render_engine, server, visuals
+from studio import captions, editorial, jobs, qa, render_engine, server, visuals
 
 
 class StoryboardApprovalTests(unittest.TestCase):
@@ -58,6 +59,28 @@ class HeavyJobTests(unittest.TestCase):
 
 
 class VisualRelevanceTests(unittest.TestCase):
+    def test_search_queries_include_only_scene_matched_product_entities(self):
+        project = {
+            "research": {
+                "entities": [
+                    {"name": "Orion Phone X", "type": "product"},
+                    {"name": "Northstar Robotics", "type": "company"},
+                ]
+            }
+        }
+        scene = {
+            "primary_search_query": "phone camera closeup",
+            "alternative_search_queries": ["smartphone lens assembly", "mobile device product"],
+            "visual_description": "The Orion Phone X camera module in a studio.",
+            "narration": "Orion Phone X introduces a new camera system.",
+        }
+
+        queries = visuals.build_queries(scene, project)
+
+        self.assertEqual(queries[0], "Orion Phone X phone camera closeup")
+        self.assertEqual(queries[1], "phone camera closeup")
+        self.assertNotIn("Northstar Robotics phone camera closeup", queries)
+
     def test_generic_query_overlap_cannot_select_an_unrelated_subject(self):
         scene = {
             "primary_search_query": "luxury electric car parked",
@@ -117,6 +140,61 @@ class VisualRelevanceTests(unittest.TestCase):
 
 
 class CreativeQualityTests(unittest.TestCase):
+    def test_caption_region_metrics_detect_bright_backgrounds(self):
+        frame = Image.new("RGB", (320, 180), (12, 16, 24))
+        draw = ImageDraw.Draw(frame)
+        draw.rectangle((38, 118, 282, 132), fill=(245, 245, 245))
+
+        stats = qa._caption_region_stats(frame, 0.70)
+
+        self.assertGreaterEqual(stats["p90_luma"], 190)
+        self.assertGreaterEqual(stats["bright_ratio"], 0.18)
+
+    def test_motion_uses_a_restrained_zoom_range(self):
+        zoom_in, _, _ = render_engine._motion_expr("slow_push", 180, True)
+        zoom_out, _, _ = render_engine._motion_expr("slow_pull", 180, False)
+
+        self.assertIn("1.02", zoom_in)
+        self.assertIn("1.08", zoom_in)
+        self.assertIn("1.08", zoom_out)
+        self.assertIn("1.02", zoom_out)
+
+    def test_chart_stats_are_animated_and_anchored_to_spoken_label(self):
+        scene = {
+            "scene_id": "s1",
+            "narration": "Orion revenue reached twelve billion dollars.",
+            "caption": "Revenue climbs",
+            "chapter": "THE NUMBERS",
+            "visual_type": "chart",
+            "source_refs": ["S1"],
+            "chart_data": [{"label": "Revenue", "value": "$12B"}],
+        }
+        words = [
+            {"word": "Orion", "start": 0.1, "end": 0.4},
+            {"word": "revenue", "start": 0.5, "end": 0.9},
+            {"word": "reached", "start": 1.0, "end": 1.3},
+            {"word": "twelve", "start": 1.4, "end": 1.8},
+            {"word": "billion", "start": 1.9, "end": 2.2},
+            {"word": "dollars.", "start": 2.3, "end": 2.7},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scene.ass"
+            captions.build_scene_ass(
+                scene,
+                words,
+                path=path,
+                width=1080,
+                height=1920,
+                duration=3.12,
+                portrait=True,
+            )
+            text = path.read_text(encoding="utf-8")
+
+        self.assertIn("Style: Stat", text)
+        self.assertIn("Revenue", text)
+        self.assertIn("$12B", text)
+        self.assertIn("0:00:00.38,0:00:02.80,Stat", text)
+
     def test_transition_plan_varies_repeated_scene_transitions(self):
         parts = [
             {"kind": "intro"},

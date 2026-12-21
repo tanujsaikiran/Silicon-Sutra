@@ -915,8 +915,29 @@ def public_asset(asset: dict[str, Any] | None) -> dict[str, Any] | None:
     return public
 
 
-def build_queries(scene: dict[str, Any]) -> list[str]:
+def build_queries(scene: dict[str, Any], project: dict[str, Any] | None = None) -> list[str]:
     raw: list[str] = [str(scene.get("primary_search_query") or "")]
+    scene_text = " ".join(
+        str(scene.get(key) or "")
+        for key in ("narration", "visual_description", "caption", "primary_search_query")
+    ).casefold()
+    entities = (project or {}).get("research", {}).get("entities") or []
+    matched_entities = []
+    for entity in entities:
+        if not isinstance(entity, dict):
+            continue
+        name = re.sub(r"\s+", " ", str(entity.get("name") or "")).strip()
+        entity_type = str(entity.get("type") or "").lower()
+        if (
+            name
+            and entity_type in {"company", "product", "person", "technology", "organization"}
+            and len(name) > 2
+            and name.casefold() in scene_text
+        ):
+            matched_entities.append((entity_type, name))
+    matched_entities.sort(key=lambda item: (item[0] == "technology", -len(item[1])))
+    if matched_entities and raw[0].strip():
+        raw.insert(0, f"{matched_entities[0][1]} {raw[0]}")
     raw.extend(str(item) for item in scene.get("alternative_search_queries") or [])
     keyword_query = " ".join(str(item) for item in scene.get("keywords") or [] if str(item).strip())
     if keyword_query:
@@ -964,7 +985,7 @@ def _candidate_assets(
     kinds = ["video"] if visual_type == "stock_video" else ["image"]
     if visual_type == "split_screen":
         kinds = ["video", "image"]
-    queries = build_queries(scene)
+    queries = build_queries(scene, project)
     if not queries:
         return []
     by_id: dict[str, dict[str, Any]] = {}
@@ -1029,7 +1050,7 @@ def search_scene(
     min_score = float(store.load_settings().get("visual_min_score", config.VISUAL_MIN_SCORE))
     research = project.get("research") or {}
     scene_for_score = {**scene, "_do_not_depict": research.get("do_not_depict") or []}
-    queries = build_queries(scene)
+    queries = build_queries(scene, project)
     notes: list[str] = []
     candidates: list[dict[str, Any]] = []
 

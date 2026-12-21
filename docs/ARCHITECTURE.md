@@ -273,8 +273,9 @@ Technical checks cover missing/irrelevant/duplicate visuals, source resolution
 and attribution, aspect ratio, A/V drift, subtitle overflow, black frames,
 missing/silent audio, loudness, frame rate and duration. A separate creative
 report checks low-scoring and repetitive visuals, long static intervals, scene
-pacing, caption font size and the estimated narration/music stem margin. Each
-issue carries severity and `scene_id` where possible. Failed scenes can be
+pacing, caption font size and rendered subtitle-region contrast, and measures
+the narration/music stems across all scenes. Each issue carries severity and
+`scene_id` where possible. Failed scenes can be
 regenerated and the final is reassembled without re-voicing the whole project.
 
 ## 8. Dependencies added

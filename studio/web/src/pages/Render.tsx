@@ -349,7 +349,7 @@ export default function Render({ project, projectId, refresh }: Ctx) {
                   <div className="creative-qa-report">
                     <CardHead
                       title="Creative quality report"
-                      sub="Visual relevance and variety, shot pacing, static intervals, subtitle sizing and estimated narration/music balance."
+                      sub="Visual relevance and variety, shot pacing, static intervals, subtitle sizing/contrast and narration/music balance."
                       icon={<Sparkles size={17} />}
                       right={<Pill tone={creativeReport.status === "pass" ? "green" : creativeReport.status === "warn" ? "yellow" : "red"}>{creativeReport.score}/100</Pill>}
                     />
