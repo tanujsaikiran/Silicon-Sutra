@@ -1,0 +1,825 @@
+"""Cinematic render engine: full-bleed media, motion, ASS captions, branded intro/outro,
+ducked audio bed, assembly, timeline and thumbnail generation."""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from PIL import Image, ImageDraw, ImageEnhance, ImageOps
+
+import audio_bed
+import config
+import voice as voice_module
+from studio import captions, graphics, store, visuals
+from studio.util import digest, probe, read_json, run, slug, word_count
+
+TRANSITION_SECONDS = {"fade": 0.28, "slide": 0.28, "none": 0.0}
+INTRO_SECONDS = 2.4
+OUTRO_SECONDS = 2.8
+
+
+class RenderError(RuntimeError):
+    pass
+
+
+def _dimensions(project: dict[str, Any]) -> tuple[int, int, bool]:
+    portrait = project.get("format") != "long"
+    return (config.STUDIO_WIDTH, config.STUDIO_HEIGHT, True) if portrait else (1920, 1080, False)
+
+
+def _filter_path(path: Path) -> str:
+    text = str(path.resolve()).replace("\\", "/")
+    text = text.replace(":", "\\:").replace("'", "\\'")
+    return text
+
+
+def _ensure_global_assets(fps: int) -> dict[str, Path]:
+    folder = config.MEDIA / "design"
+    folder.mkdir(parents=True, exist_ok=True)
+    overlay = folder / "gradient_overlay.png"
+    if not overlay.exists():
+        graphics.make_gradient_overlay(overlay, config.STUDIO_WIDTH, config.STUDIO_HEIGHT)
+    brand = folder / "brand_overlay.png"
+    if not brand.exists():
+        graphics.make_brand_overlay(brand, config.STUDIO_WIDTH, config.STUDIO_HEIGHT)
+    # Landscape variants.
+    overlay_l = folder / "gradient_overlay_landscape.png"
+    if not overlay_l.exists():
+        graphics.make_gradient_overlay(overlay_l, 1920, 1080)
+    brand_l = folder / "brand_overlay_landscape.png"
+    if not brand_l.exists():
+        graphics.make_brand_overlay(brand_l, 1920, 1080)
+    progress = folder / "progress_bar.png"
+    if not progress.exists():
+        bar = Image.new("RGBA", (config.STUDIO_WIDTH, 10), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(bar)
+        draw.rectangle((0, 0, config.STUDIO_WIDTH, 10), fill=(34, 211, 238, 255))
+        bar.save(progress)
+    progress_l = folder / "progress_bar_landscape.png"
+    if not progress_l.exists():
+        bar = Image.new("RGBA", (1920, 10), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(bar)
+        draw.rectangle((0, 0, 1920, 10), fill=(34, 211, 238, 255))
+        bar.save(progress_l)
+    return {
+        "overlay": overlay,
+        "brand": brand,
+        "overlay_landscape": overlay_l,
+        "brand_landscape": brand_l,
+        "progress": progress,
+        "progress_landscape": progress_l,
+    }
+
+
+def _motion_expr(motion: str, frames: int, portrait: bool) -> tuple[str, str, str]:
+    frames = max(1, frames)
+    zoom_in = "min(1.04+0.10*on/{n},1.14)".format(n=frames)
+    zoom_out = "max(1.14-0.10*on/{n},1.04)".format(n=frames)
+    center_x = "iw/2-(iw/zoom/2)"
+    center_y = "ih/2-(ih/zoom/2)"
+    motion = motion or "slow_push"
+    if motion == "slow_pull":
+        return zoom_out, center_x, center_y
+    if motion == "pan_left":
+        return "1.08", "(iw-iw/zoom)*(1-on/{n})".format(n=frames), center_y
+    if motion == "pan_right":
+        return "1.08", "(iw-iw/zoom)*(on/{n})".format(n=frames), center_y
+    if motion == "tilt_up":
+        return "1.08", center_x, "(ih-ih/zoom)*(1-on/{n})".format(n=frames)
+    if motion == "tilt_down":
+        return "1.08", center_x, "(ih-ih/zoom)*(on/{n})".format(n=frames)
+    if motion == "static":
+        return "1.03", center_x, center_y
+    return zoom_in, center_x, center_y
+
+
+def _visual_input(asset_path: Path, kind: str) -> list[str]:
+    if kind == "video":
+        return ["-stream_loop", "-1", "-i", str(asset_path)]
+    return ["-loop", "1", "-framerate", "30", "-i", str(asset_path)]
+
+
+def _visual_chain(
+    input_index: int,
+    output_label: str,
+    width: int,
+    height: int,
+    frames: int,
+    motion: str,
+) -> str:
+    zoom, x_expr, y_expr = _motion_expr(motion, frames, height > width)
+    return (
+        f"[{input_index}:v]scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={width * 2}:{height * 2},"
+        f"zoompan=z='{zoom}':x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps=30,"
+        f"eq=contrast=1.06:saturation=1.08:brightness=-0.012,"
+        f"vignette=PI/5,setsar=1[{output_label}]"
+    )
+
+
+def _credit_lines(project: dict[str, Any], scene: dict[str, Any], asset: dict[str, Any] | None) -> tuple[str, str]:
+    research = project.get("research") or {}
+    sources = {source.get("id"): source for source in research.get("sources") or []}
+    publishers: list[str] = []
+    for ref in scene.get("source_refs") or []:
+        source = sources.get(ref)
+        if source and source.get("publisher"):
+            publisher = str(source["publisher"]).replace("www.", "")
+            if publisher not in publishers:
+                publishers.append(publisher)
+    if not publishers:
+        for source in (research.get("sources") or [])[:1]:
+            if source.get("publisher"):
+                publishers.append(str(source["publisher"]).replace("www.", ""))
+    source_line = f"SOURCE · {' / '.join(publishers)[:44]}" if publishers else ""
+    if not asset:
+        return source_line, ""
+    provider = str(asset.get("provider") or "")
+    attribution = asset.get("attribution") or {}
+    if provider == "pixabay":
+        visual_line = f"VISUAL · PIXABAY / {attribution.get('author', 'contributor')}"
+    elif provider == "pexels":
+        visual_line = f"VISUAL · PEXELS / {attribution.get('author', 'contributor')}"
+    elif provider == "local":
+        visual_line = f"VISUAL · LOCAL / {attribution.get('author', 'library')}"
+    elif provider == "gemini":
+        visual_line = "VISUAL · GEMINI AI ILLUSTRATION"
+    else:
+        visual_line = "VISUAL · SILICON SUTRA ORIGINAL GRAPHIC"
+    return source_line, visual_line
+
+
+def _save_voice(project_dir: Path, scene: dict[str, Any], result: Any) -> list[dict[str, Any]]:
+    words = [
+        {"start": round(float(item.start), 4), "end": round(float(item.end), 4), "word": str(item.word)}
+        for item in result.words
+    ]
+    audio_path = Path(result.path)
+    scene["voice"] = {
+        "path": store.relative_path(audio_path),
+        "duration": round(float(result.duration), 3),
+        "engine": result.engine,
+        "words": words,
+    }
+    return words
+
+
+def _render_scene_part(
+    project: dict[str, Any],
+    scene: dict[str, Any],
+    *,
+    width: int,
+    height: int,
+    portrait: bool,
+    fps: int,
+    workdir: Path,
+    parts_dir: Path,
+    global_assets: dict[str, Path],
+    index: int,
+    total: int,
+) -> dict[str, Any]:
+    project_id = project["id"]
+    project_dir = store.project_dir(project_id)
+    scene_id = scene["scene_id"]
+
+    # --- 1. Voice ---------------------------------------------------------
+    narration = str(scene.get("narration") or "").strip()
+    if not narration:
+        raise RenderError(f"{scene_id}: narration is empty")
+    audio_path = project_dir / "audio" / f"{scene_id}.wav"
+    existing_voice = scene.get("voice") or {}
+    existing_audio = store.project_file(project_id, existing_voice.get("path")) if existing_voice.get("path") else None
+    existing_words = existing_voice.get("words") or []
+    if (
+        existing_audio is not None
+        and existing_audio.exists()
+        and float(existing_voice.get("duration") or 0.0) >= 0.4
+        and existing_words
+        and str(existing_voice.get("spoken_text") or narration) == narration
+    ):
+        # Reuse narration synthesized by the Voice Studio / earlier render pass.
+        audio_path = existing_audio
+        voice_duration = float(existing_voice["duration"])
+        words = existing_words
+        store.log(project_id, "render", f"{scene_id}: reusing synthesized narration ({voice_duration:.2f}s)")
+    else:
+        voice_settings = project.get("voice") or {}
+        mode = str(voice_settings.get("mode") or store.load_settings().get("voice_mode") or config.VOICE_MODE)
+        speed = float(voice_settings.get("speed") or store.load_settings().get("tts_speed") or config.TTS_SPEED)
+        store.log(project_id, "voice", f"{scene_id}: synthesizing narration ({word_count(narration)} words)")
+        result = voice_module.synth_scene(narration, audio_path, mode=mode, speed=speed)
+        words = _save_voice(project_dir, scene, result)
+        scene["voice"]["spoken_text"] = narration
+        scene["voice"]["mode"] = mode
+        scene["voice"]["speed"] = speed
+        voice_duration = float(result.duration)
+    if voice_duration < 0.4:
+        raise RenderError(f"{scene_id}: synthesized voice is empty ({voice_duration:.2f}s)")
+    duration = round((voice_duration + 0.42) * fps) / fps
+    frames = max(1, int(round(duration * fps)))
+
+    # --- 2. Visual --------------------------------------------------------
+    visual = scene.get("visual") or {}
+    asset = visual.get("selected")
+    if not isinstance(asset, dict):
+        store.log(project_id, "visuals", f"{scene_id}: no selected asset; searching now", "warn")
+        result_visual = visuals.search_scene(project, scene)
+        visual = result_visual
+        scene["visual"] = visual
+        asset = visual.get("selected")
+    if not isinstance(asset, dict):
+        asset = visuals.fallback_asset(project, scene)
+        visual["selected"] = asset
+        scene["visual"] = visual
+    asset_path = visuals.ensure_local(asset)
+    if not asset_path:
+        store.log(project_id, "visuals", f"{scene_id}: selected asset could not be downloaded; using graphic", "warn")
+        asset = visuals.fallback_asset(project, scene)
+        visual["selected"] = asset
+        scene["visual"] = visual
+        asset_path = visuals.ensure_local(asset)
+    if not asset_path:
+        raise RenderError(f"{scene_id}: no usable visual asset")
+    asset_kind = "video" if asset.get("kind") == "video" else "image"
+    asset = visuals.refresh_asset(asset)
+    store.upsert_asset(asset)
+
+    # Split screen: pair the selected asset with the first distinct alternative.
+    split_second_path: Path | None = None
+    split_second_asset: dict[str, Any] | None = None
+    if str(scene.get("visual_type")) == "split_screen":
+        for candidate in visual.get("alternatives") or []:
+            if candidate.get("asset_id") == asset.get("asset_id"):
+                continue
+            if candidate.get("kind") == "graphic" and candidate.get("provider") == "silicon_sutra":
+                continue
+            try:
+                path = visuals.ensure_local(candidate)
+            except Exception:
+                continue
+            if path:
+                split_second_path = path
+                split_second_asset = candidate
+                break
+
+    # --- 3. Captions / headline ------------------------------------------
+    source_line, visual_line = _credit_lines(project, scene, asset)
+    ass_path = workdir / f"s{index:03d}.ass"
+    layout = captions.build_scene_ass(
+        scene,
+        words,
+        path=ass_path,
+        width=width,
+        height=height,
+        duration=duration,
+        portrait=portrait,
+        index=index,
+        total=total,
+        channel=config.CHANNEL_NAME,
+        source_line=source_line,
+        visual_line=visual_line,
+    )
+
+    # --- 4. FFmpeg composition -------------------------------------------
+    overlay = global_assets["overlay" if portrait else "overlay_landscape"]
+    brand = global_assets["brand" if portrait else "brand_landscape"]
+    part = parts_dir / f"s{index:03d}.mp4"
+
+    inputs: list[str] = []
+    filters: list[str] = []
+    if split_second_path is not None and asset_kind == "video" and split_second_asset:
+        second_kind = "video" if split_second_asset.get("kind") == "video" else "image"
+        half_h = height // 2
+        inputs += _visual_input(asset_path, asset_kind)
+        inputs += _visual_input(split_second_path, second_kind)
+        inputs += ["-i", str(audio_path)]
+        inputs += ["-loop", "1", "-framerate", str(fps), "-i", str(overlay)]
+        inputs += ["-loop", "1", "-framerate", str(fps), "-i", str(brand)]
+        filters.append(_visual_chain(0, "top", width, half_h, frames, "slow_push"))
+        filters.append(_visual_chain(1, "bottom", width, half_h, frames, "slow_pull"))
+        filters.append(
+            f"[top][bottom]vstack=inputs=2,"
+            f"drawbox=x=0:y={half_h - 3}:w={width}:h=6:color=0xFFD426@0.95:t=fill,"
+            f"setsar=1[bg]"
+        )
+        # Indices: 0=visual A, 1=visual B, 2=audio, 3=overlay, 4=brand
+        audio_idx, overlay_idx, brand_idx = 2, 3, 4
+    else:
+        inputs += _visual_input(asset_path, asset_kind)
+        inputs += ["-i", str(audio_path)]
+        inputs += ["-loop", "1", "-framerate", str(fps), "-i", str(overlay)]
+        inputs += ["-loop", "1", "-framerate", str(fps), "-i", str(brand)]
+        motion = str(scene.get("camera_motion") or "slow_push")
+        filters.append(_visual_chain(0, "bg", width, height, frames, motion))
+        audio_idx, overlay_idx, brand_idx = 1, 2, 3
+
+    filters.append(
+        f"[{audio_idx}:a]highpass=f=70,lowpass=f=14500,"
+        f"equalizer=f=220:t=q:w=1:g=-1.0,equalizer=f=3400:t=q:w=1:g=1.8,"
+        f"acompressor=threshold=-20dB:ratio=2.6:attack=6:release=80,"
+        f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        f"apad,atrim=0:{duration:.4f}[a]"
+    )
+    filters.append(f"[bg][{overlay_idx}:v]overlay=0:0:shortest=1[graded]")
+    filters.append(f"[graded][{brand_idx}:v]overlay=0:0:shortest=1[branded]")
+    filters.append(
+        f"[branded]subtitles=filename='{_filter_path(ass_path)}':fontsdir='{_filter_path(config.STUDIO_FONTS)}',"
+        f"format=yuv420p[v]"
+    )
+
+    command = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        *inputs,
+        "-filter_complex", ";".join(filters),
+        "-map", "[v]", "-map", "[a]",
+        "-t", f"{duration:.4f}", "-r", str(fps),
+        "-c:v", "libx264", "-preset", config.STUDIO_PRESET, "-crf", str(config.STUDIO_CRF),
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-movflags", "+faststart",
+        str(part),
+    ]
+    try:
+        run(command, timeout=900)
+    except Exception as exc:
+        # If libass/fonts fail, retry without the subtitles filter so a render still completes.
+        store.log(project_id, "render", f"{scene_id}: ffmpeg failed, retrying without subtitle burn-in: {exc}", "warn")
+        filters = [f for f in filters if "subtitles=" not in f]
+        filters.append("[branded]format=yuv420p[v]")
+        command[command.index("-filter_complex") + 1] = ";".join(filters)
+        run(command, timeout=900)
+        layout["overflow"] = True
+        layout["subtitle_fallback"] = True
+
+    scene["render"] = {
+        "part": part.relative_to(project_dir).as_posix(),
+        "duration": round(duration, 3),
+        "audio_duration": round(voice_duration, 3),
+        "caption_overflow": bool(layout.get("overflow")),
+        "caption_lines": layout.get("caption_lines", 0),
+        "caption_font_sizes": layout.get("caption_font_sizes", []),
+        "caption_events": layout.get("caption_events", 0),
+        "headline_size": layout.get("headline_size"),
+        "subtitle_fallback": bool(layout.get("subtitle_fallback")),
+        "asset_id": asset.get("asset_id"),
+        "asset_provider": asset.get("provider"),
+        "attribution": asset.get("attribution"),
+        "source_line": source_line,
+        "visual_line": visual_line,
+        "width": width,
+        "height": height,
+        "rendered_at": time.time(),
+    }
+    scene["qa"] = {"status": "pending", "issues": []}
+    store.log(
+        project_id,
+        "render",
+        f"{scene_id}: scene rendered ({duration:.2f}s, asset {asset.get('asset_id')}, overflow={layout.get('overflow')})",
+    )
+    return scene["render"]
+
+
+def _encode_frame_sequence(frames: list[Path], folder: Path, output: Path, *, fps: int, width: int, height: int) -> Path:
+    command = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-framerate", str(fps), "-i", str(folder / "f%04d.png"),
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+        "-t", f"{len(frames) / fps:.4f}",
+        "-c:v", "libx264", "-preset", config.STUDIO_PRESET, "-crf", str(config.STUDIO_CRF),
+        "-pix_fmt", "yuv420p", "-r", str(fps),
+        "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
+        "-shortest", "-movflags", "+faststart", str(output),
+    ]
+    run(command, timeout=300)
+    return output
+
+
+def _ensure_brand_clips(project: dict[str, Any], parts_dir: Path, workdir: Path, width: int, height: int, fps: int, portrait: bool) -> dict[str, Any]:
+    settings = store.load_settings()
+    channel = config.CHANNEL_NAME
+    clips: dict[str, Any] = {}
+    if settings.get("intro", config.STUDIO_INTRO):
+        signature = digest(f"{project.get('topic')}|{channel}|{width}x{height}|intro-v2", 12)
+        output = parts_dir / f"intro_{signature}.mp4"
+        if not output.exists():
+            folder = workdir / "intro_frames"
+            if folder.exists():
+                shutil.rmtree(folder)
+            frames = graphics.make_intro_frames(
+                folder, str(project.get("topic") or "Tech intelligence"),
+                width=width, height=height, fps=fps, duration=INTRO_SECONDS, channel=channel,
+            )
+            _encode_frame_sequence(frames, folder, output, fps=fps, width=width, height=height)
+            shutil.rmtree(folder, ignore_errors=True)
+        clips["intro"] = {"path": output, "duration": INTRO_SECONDS}
+    if settings.get("outro", config.STUDIO_OUTRO):
+        signature = digest(f"{channel}|{width}x{height}|outro-v2", 12)
+        output = parts_dir / f"outro_{signature}.mp4"
+        if not output.exists():
+            folder = workdir / "outro_frames"
+            if folder.exists():
+                shutil.rmtree(folder)
+            frames = graphics.make_outro_frames(
+                folder, width=width, height=height, fps=fps, duration=OUTRO_SECONDS, channel=channel,
+            )
+            _encode_frame_sequence(frames, folder, output, fps=fps, width=width, height=height)
+            shutil.rmtree(folder, ignore_errors=True)
+        clips["outro"] = {"path": output, "duration": OUTRO_SECONDS}
+    return clips
+
+
+def _assemble(
+    parts: list[dict[str, Any]],
+    *,
+    output: Path,
+    transition: str,
+    fps: int,
+    width: int,
+    height: int,
+    music: Path | None,
+    sfx: Path | None,
+    progress_png: Path,
+    total_duration: float,
+) -> None:
+    count = len(parts)
+    if count == 0:
+        raise RenderError("Nothing to assemble")
+    transition = transition if transition in TRANSITION_SECONDS else "fade"
+    transition_seconds = TRANSITION_SECONDS[transition]
+    xfade_name = "slideleft" if transition == "slide" else "fade"
+    inputs: list[str] = []
+    for part in parts:
+        inputs += ["-i", str(part["path"])]
+    music_index = None
+    sfx_index = None
+    next_input = len(parts)
+    if music is not None:
+        music_index = next_input
+        next_input += 1
+        inputs += ["-stream_loop", "-1", "-i", str(music)]
+    if sfx is not None:
+        sfx_index = next_input
+        next_input += 1
+        inputs += ["-stream_loop", "-1", "-i", str(sfx)]
+    progress_index = next_input
+    inputs += ["-loop", "1", "-framerate", str(fps), "-i", str(progress_png)]
+
+    filters: list[str] = []
+    for index in range(count):
+        filters.append(f"[{index}:v]settb=AVTB,fps={fps},setsar=1,format=yuv420p[nv{index}]")
+        filters.append(f"[{index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[na{index}]")
+
+    cumulative = parts[0]["duration"]
+    prev_v = "nv0"
+    prev_a = "na0"
+    for index in range(1, count):
+        offset = max(0.0, cumulative - transition_seconds * index)
+        if transition_seconds > 0:
+            filters.append(
+                f"[{prev_v}][nv{index}]xfade=transition={xfade_name}:duration={transition_seconds}:offset={offset:.3f}[v{index}]"
+            )
+            filters.append(f"[{prev_a}][na{index}]acrossfade=d={transition_seconds}:c1=tri:c2=tri[a{index}]")
+            prev_v, prev_a = f"v{index}", f"a{index}"
+        else:
+            filters.append(f"[{prev_v}][nv{index}]concat=n=2:v=1:a=0[v{index}]")
+            filters.append(f"[{prev_a}][na{index}]concat=n=2:v=0:a=1[a{index}]")
+            prev_v, prev_a = f"v{index}", f"a{index}"
+        cumulative += parts[index]["duration"]
+
+    video_tail = (
+        f"[{prev_v}]fps={fps},format=yuv420p,"
+        f"fade=t=in:st=0:d=0.30,fade=t=out:st={max(0.0, total_duration - 0.45):.3f}:d=0.45[basev]"
+    )
+    filters.append(video_tail)
+    filters.append(
+        f"[basev][{progress_index}:v]overlay=x='-W+W*min(1,t/{total_duration:.3f})':y=H-10:shortest=1[vout]"
+    )
+
+    lufs = config.TARGET_LUFS or "-14"
+    if music_index is not None and sfx_index is not None:
+        filters.append(f"[{prev_a}]asplit=2[vsc][vmain]")
+        filters.append(
+            f"[{music_index}:a]volume=0.11,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[music]"
+        )
+        filters.append(
+            f"[{sfx_index}:a]volume=0.16,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[sfx]"
+        )
+        filters.append(
+            "[music][vsc]sidechaincompress=threshold=0.045:ratio=5:attack=18:release=320[duck]"
+        )
+        filters.append("[vmain][duck][sfx]amix=inputs=3:duration=first:normalize=0[mix]")
+        filters.append(
+            f"[mix]apad,atrim=0:{total_duration:.3f},loudnorm=I={lufs}:TP=-1.0:LRA=9,"
+            f"aresample=48000,alimiter=limit=0.95[aout]"
+        )
+    else:
+        filters.append(
+            f"[{prev_a}]apad,atrim=0:{total_duration:.3f},loudnorm=I={lufs}:TP=-1.0:LRA=9,"
+            f"aresample=48000,alimiter=limit=0.95[aout]"
+        )
+
+    command = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        *inputs,
+        "-filter_complex", ";".join(filters),
+        "-map", "[vout]", "-map", "[aout]",
+        "-t", f"{total_duration:.3f}", "-r", str(fps),
+        "-c:v", "libx264", "-preset", config.STUDIO_PRESET, "-crf", str(config.STUDIO_CRF),
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-movflags", "+faststart", str(output),
+    ]
+    run(command, timeout=1800)
+
+
+def _make_thumbnail(final: Path, project: dict[str, Any], output: Path, portrait: bool) -> None:
+    width, height = (1080, 1920) if portrait else (1280, 720)
+    tmp_frame = output.parent / "thumb_frame.jpg"
+    try:
+        run(
+            [
+                "ffmpeg", "-v", "error", "-y", "-ss", "3.0", "-i", str(final),
+                "-frames:v", "1", "-q:v", "2", str(tmp_frame),
+            ],
+            timeout=60,
+        )
+        with Image.open(tmp_frame) as frame:
+            image = ImageOps.fit(frame.convert("RGB"), (width, height), Image.Resampling.LANCZOS)
+            image = ImageEnhance.Brightness(image).enhance(0.55)
+            image = ImageEnhance.Color(image).enhance(1.05)
+    except Exception:
+        image = Image.new("RGB", (width, height), (6, 10, 19))
+    image = image.convert("RGBA")
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    # Vertical scrim.
+    for y in range(height):
+        top = max(0.0, 1.0 - y / (height * 0.45))
+        bottom = max(0.0, (y - height * 0.45) / (height * 0.55))
+        alpha = int(200 * min(1.0, top * 0.9 + bottom))
+        if alpha:
+            draw.line((0, y, width, y), fill=(4, 8, 16, alpha))
+    image = Image.alpha_composite(image, overlay)
+    draw = ImageDraw.Draw(image)
+    graphics._brand(draw, 56, 56, 32 if portrait else 28)
+    draw.line((56, 116, width - 56, 116), fill=(140, 175, 230, 40), width=1)
+    title = str((project.get("script") or {}).get("title") or project.get("topic") or "Tech Brief")
+    title_font = graphics.load_font("heavy", 92 if portrait else 64)
+    lines = graphics.wrap(draw, title, title_font, width - 120)[:4]
+    y = int(height * 0.24) if portrait else 180
+    line_height = int((92 if portrait else 64) * 1.12)
+    for index, line in enumerate(lines):
+        if index == len(lines) - 1:
+            bbox = draw.textbbox((60, y), line, font=title_font)
+            draw.rounded_rectangle((bbox[0] - 10, bbox[1] - 4, bbox[2] + 10, bbox[3] + 8), radius=10, fill=(255, 212, 38, 255))
+            draw.text((60, y), line, font=title_font, fill=(9, 13, 24, 255))
+        else:
+            draw.text((60, y), line, font=title_font, fill=(240, 245, 255, 255))
+        y += line_height
+    draw.rounded_rectangle((60, height - 160, 300, height - 150), radius=5, fill=(34, 211, 238, 255))
+    draw.text((60, height - 128), "TECH INTELLIGENCE", font=graphics.load_font("mono", 22), fill=(142, 160, 196, 255))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    image.convert("RGB").save(output, quality=93)
+    tmp_frame.unlink(missing_ok=True)
+
+
+def _build_audio_bed(total: float, boundaries: list[float], workdir: Path) -> tuple[Path | None, Path | None]:
+    settings = store.load_settings()
+    if not settings.get("music_bed", config.MUSIC_BED) or total <= 6:
+        return None, None
+    music = workdir / "music.wav"
+    sfx = workdir / "sfx.wav"
+    audio_bed.build_music(music, total)
+    audio_bed.build_sfx(sfx, total, boundaries)
+    return music, sfx
+
+
+def render_project(
+    project: dict[str, Any],
+    *,
+    only_scene_ids: list[str] | None = None,
+    progress: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    project_id = project["id"]
+    scenes = project.get("scenes") or []
+    if not scenes:
+        raise RenderError("Generate a script and visuals before rendering")
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        raise RenderError("FFmpeg and ffprobe must be installed and available on PATH")
+    width, height, portrait = _dimensions(project)
+    fps = config.STUDIO_FPS
+    project_dir = store.project_dir(project_id)
+    render_dir = project_dir / "render"
+    parts_dir = render_dir / "parts"
+    workdir = render_dir / "work"
+    for folder in (render_dir, parts_dir, workdir):
+        folder.mkdir(parents=True, exist_ok=True)
+    global_assets = _ensure_global_assets(fps)
+
+    target_set = set(only_scene_ids or [])
+    total = len(scenes)
+
+    def report(pct: int, message: str) -> None:
+        store.set_stage(project_id, "render", pct, message, status="rendering")
+        if progress:
+            progress(pct, message)
+
+    store.update_project(
+        project_id,
+        lambda item: item.update({"status": "rendering", "error": None, "qa": None}),
+    )
+    store.log(project_id, "render", f"Render started ({total} scenes, {width}x{height}@{fps})")
+
+    # 1. Scenes
+    for index, scene in enumerate(scenes):
+        scene_id = scene.get("scene_id") or f"s{index + 1}"
+        scene["scene_id"] = scene_id
+        existing = scene.get("render") or {}
+        existing_path = store.project_file(project_id, existing.get("part")) if existing.get("part") else None
+        if existing_path is not None and existing_path.exists() and existing_path.is_relative_to(project_dir):
+            existing["part"] = existing_path.relative_to(project_dir).as_posix()
+        reuse = bool(
+            target_set
+            and scene_id not in target_set
+            and existing_path is not None
+            and existing_path.exists()
+            and scene.get("voice")
+        )
+        if reuse:
+            scene["qa"] = {"status": "pending", "issues": []}
+            store.log(project_id, "render", f"{scene_id}: reusing existing scene render")
+            continue
+        report(int(5 + 65 * index / total), f"Rendering scene {index + 1}/{total}")
+        _render_scene_part(
+            project, scene, width=width, height=height, portrait=portrait, fps=fps,
+            workdir=workdir, parts_dir=parts_dir, global_assets=global_assets,
+            index=index, total=total,
+        )
+        store.update_project(project_id, lambda item, s=list(scenes): item.update({"scenes": s}))
+
+    # 2. Intro / outro
+    report(72, "Building branded intro and outro")
+    clips = _ensure_brand_clips(project, parts_dir, workdir, width, height, fps, portrait)
+
+    # 3. Timeline + assembly parts
+    sequence: list[dict[str, Any]] = []
+    if clips.get("intro"):
+        sequence.append({"kind": "intro", "scene_id": None, "path": clips["intro"]["path"], "duration": clips["intro"]["duration"]})
+    for scene in scenes:
+        part_rel = (scene.get("render") or {}).get("part")
+        if not part_rel:
+            raise RenderError(f"Missing rendered part for {scene.get('scene_id')}")
+        part = project_dir / part_rel
+        if not part.exists():
+            raise RenderError(f"Rendered part missing on disk: {part_rel}")
+        sequence.append(
+            {
+                "kind": "scene",
+                "scene_id": scene["scene_id"],
+                "path": part,
+                "duration": float(scene["render"]["duration"]),
+            }
+        )
+    if clips.get("outro"):
+        sequence.append({"kind": "outro", "scene_id": None, "path": clips["outro"]["path"], "duration": clips["outro"]["duration"]})
+
+    transition = str(store.load_settings().get("transition") or config.STUDIO_TRANSITION)
+    transition_seconds = TRANSITION_SECONDS.get(transition, 0.28)
+    total_duration = sum(item["duration"] for item in sequence) - transition_seconds * max(0, len(sequence) - 1)
+    total_duration = round(total_duration, 3)
+
+    # Timeline (informational, stored for the UI).
+    cursor = 0.0
+    timeline_scenes: list[dict[str, Any]] = []
+    boundaries: list[float] = []
+    video_track: list[dict[str, Any]] = []
+    audio_track: list[dict[str, Any]] = []
+    intro_meta = None
+    outro_meta = None
+    captions_by_id = {scene.get("scene_id"): scene.get("caption") for scene in scenes}
+    for position, item in enumerate(sequence):
+        start = max(0.0, cursor - transition_seconds) if position else 0.0
+        end = start + item["duration"]
+        kind = item["kind"]
+        label = captions_by_id.get(item.get("scene_id")) or ("Intro" if kind == "intro" else "Outro" if kind == "outro" else f"Scene {position}")
+        if kind == "intro":
+            intro_meta = {"start": round(start, 3), "end": round(end, 3), "duration": round(item["duration"], 3)}
+        elif kind == "outro":
+            outro_meta = {"start": round(start, 3), "end": round(end, 3), "duration": round(item["duration"], 3)}
+        else:
+            timeline_scenes.append(
+                {
+                    "scene_id": item["scene_id"],
+                    "kind": "scene",
+                    "start": round(start, 3),
+                    "end": round(end, 3),
+                    "duration": round(item["duration"], 3),
+                    "label": label,
+                    "caption": label,
+                    "voiced": True,
+                }
+            )
+            boundaries.append(round(start, 3))
+        video_track.append(
+            {
+                "kind": kind,
+                "scene_id": item.get("scene_id"),
+                "start": round(start, 3),
+                "end": round(end, 3),
+                "duration": round(item["duration"], 3),
+                "label": label,
+            }
+        )
+        audio_track.append(
+            {
+                "kind": "voice",
+                "scene_id": item.get("scene_id"),
+                "start": round(start, 3),
+                "end": round(end, 3),
+                "duration": round(item["duration"], 3),
+                "label": label,
+            }
+        )
+        cursor = end
+
+    timeline = {
+        "fps": fps,
+        "width": width,
+        "height": height,
+        "portrait": portrait,
+        "intro": intro_meta,
+        "outro": outro_meta,
+        "scenes": timeline_scenes,
+        "total_duration": total_duration,
+        "transition": transition,
+        "transition_seconds": transition_seconds,
+        "tracks": {"video": video_track, "audio": audio_track},
+    }
+    store.update_project(project_id, lambda item: item.update({"timeline": timeline, "scenes": scenes}))
+
+    # 4. Audio bed + final assembly
+    report(78, "Mixing audio bed and assembling")
+    music, sfx = _build_audio_bed(total_duration, boundaries[1:], workdir)
+    final = render_dir / "final.mp4"
+    progress_png = global_assets["progress" if portrait else "progress_landscape"]
+    _assemble(
+        sequence,
+        output=final,
+        transition=transition,
+        fps=fps,
+        width=width,
+        height=height,
+        music=music,
+        sfx=sfx,
+        progress_png=progress_png,
+        total_duration=total_duration,
+    )
+
+    # 5. Thumbnail
+    report(94, "Creating thumbnail")
+    thumb = render_dir / "thumb.jpg"
+    _make_thumbnail(final, project, thumb, portrait)
+
+    info = probe(final)
+    actual_duration = round(float(info["duration"]), 3)
+    render_meta = {
+        "path": store.relative_path(final),
+        "video_url": f"/api/projects/{project_id}/file/video",
+        "thumbnail": store.relative_path(thumb),
+        "thumbnail_url": f"/api/projects/{project_id}/file/thumb",
+        "duration": actual_duration,
+        "expected_duration": total_duration,
+        "width": info["width"] or width,
+        "height": info["height"] or height,
+        "fps": info["fps"] or fps,
+        "size": info["size"],
+        "status": "done",
+        "rendered_at": time.time(),
+        "voice_engine": (scenes[0].get("voice") or {}).get("engine") if scenes else None,
+    }
+    store.update_project(
+        project_id,
+        lambda item: item.update(
+            {
+                "render": render_meta,
+                "timeline": timeline,
+                "scenes": scenes,
+                "status": "qa_pending",
+                "timeline_ready": True,
+            }
+        ),
+    )
+    store.log(
+        project_id,
+        "render",
+        f"Render complete: {actual_duration:.2f}s, {render_meta['width']}x{render_meta['height']}, {render_meta['size'] / 1e6:.1f} MB",
+    )
+    if progress:
+        progress(100, "Render complete")
+    return render_meta
