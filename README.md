@@ -99,7 +99,9 @@ with a concise headline, chapter label, context, optional source-backed metric,
 publisher attribution, narration captions, and subtle moving-footage crops.
 The Studio renderer also uses scene-aware fade/slide transitions, a restrained
 smoothed colour normalization pass, and smoother narration tails. Its separate
-creative QA report checks visual relevance and repetition, long static
+creative QA report checks visual relevance (including explicit core-subject
+mismatches) and repeated stock visuals across
+the storyboard, long static
 intervals, scenes exceeding a 12-second pacing target, caption sizing and
 rendered contrast, scene-to-scene exposure and colour-cast jumps, narration
 pause rhythm, and narration/music balance across the scene stems. Relevant

@@ -272,8 +272,10 @@ A second Gemini pass audits each narration against the research and flags unsupp
 Technical checks cover missing/irrelevant/duplicate visuals, source resolution
 and attribution, aspect ratio, A/V drift, subtitle overflow, black frames,
 missing/silent audio, loudness, frame rate and duration. A separate creative
-report checks low-scoring and repetitive visuals, long static intervals, scene
-pacing, caption font size and rendered subtitle-region contrast, and measures
+report checks low-scoring and core-subject-mismatched visuals, repeated stock
+visuals across non-adjacent scenes, long static intervals, scene pacing, caption
+font size and rendered
+subtitle-region contrast, and measures
 the narration/music stems across all scenes. It also samples scene frames for
 large exposure or colour-cast jumps across cuts; these are review warnings,
 not automatic corrections, so intentional changes in scene lighting remain

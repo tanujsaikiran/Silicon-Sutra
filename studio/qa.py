@@ -300,13 +300,30 @@ def _creative_report(project: dict[str, Any], final_path: Path) -> dict[str, Any
     weak_visuals: list[dict[str, Any]] = []
     for scene in scenes:
         selected = ((scene.get("visual") or {}).get("selected") or {})
-        score = (selected.get("score") or {}).get("total")
+        score_data = selected.get("score") or {}
+        subject_mismatch = (
+            score_data.get("subject_match") is False
+            and selected.get("kind") != "graphic"
+            and str(scene.get("visual_type") or "stock_video") not in {"chart", "map", "motion_graphic", "illustration"}
+        )
+        if subject_mismatch:
+            sid = str(scene.get("scene_id") or "?")
+            weak_visuals.append(
+                _issue(
+                    "creative_visuals",
+                    "creative_subject_mismatch",
+                    WARN,
+                    f"{sid}: selected visual has no matching core subject terms; review or replace it.",
+                    sid,
+                )
+            )
+        score = score_data.get("total")
         if score is not None:
             try:
                 value = float(score)
             except (TypeError, ValueError):
                 continue
-            if value < 60:
+            if value < 60 and not subject_mismatch:
                 sid = str(scene.get("scene_id") or "?")
                 weak_visuals.append(
                     _issue("creative_visuals", "creative_low_relevance", WARN, f"{sid}: visual relevance score is {value:.0f}/100.", sid)
@@ -320,31 +337,39 @@ def _creative_report(project: dict[str, Any], final_path: Path) -> dict[str, Any
     )
 
     repeated_visuals: list[dict[str, Any]] = []
-    prior: tuple[str, set[str]] | None = None
+    visual_history: list[tuple[str, str, set[str]]] = []
     for scene in scenes:
         selected = ((scene.get("visual") or {}).get("selected") or {})
         asset_id = str(selected.get("asset_id") or "")
+        visual_type = str(scene.get("visual_type") or "stock_video")
+        if visual_type in {"chart", "map", "motion_graphic"} or selected.get("kind") == "graphic":
+            continue
         tokens = _visual_tokens(selected)
-        if prior and tokens and prior[1]:
-            union = len(tokens | prior[1])
-            similarity = len(tokens & prior[1]) / union if union else 0.0
-            if asset_id == prior[0] or similarity >= 0.7:
-                sid = str(scene.get("scene_id") or "?")
-                repeated_visuals.append(
-                    _issue(
-                        "creative_diversity",
-                        "creative_repetitive_visual",
-                        WARN,
-                        f"{sid}: visual is very similar to the previous scene (similarity {similarity:.0%}).",
-                        sid,
-                    )
+        sid = str(scene.get("scene_id") or "?")
+        closest: tuple[str, float] | None = None
+        for prior_id, prior_asset_id, prior_tokens in visual_history:
+            similarity = 1.0 if asset_id and asset_id == prior_asset_id else 0.0
+            if tokens and prior_tokens:
+                union = len(tokens | prior_tokens)
+                similarity = max(similarity, len(tokens & prior_tokens) / union if union else 0.0)
+            if similarity >= 0.7 and (closest is None or similarity > closest[1]):
+                closest = (prior_id, similarity)
+        if closest:
+            repeated_visuals.append(
+                _issue(
+                    "creative_diversity",
+                    "creative_repetitive_visual",
+                    WARN,
+                    f"{sid}: visual is very similar to earlier scene {closest[0]} (similarity {closest[1]:.0%}).",
+                    sid,
                 )
-        prior = (asset_id, tokens)
+            )
+        visual_history.append((sid, asset_id, tokens))
     add(
         "visual_diversity",
         "Visual diversity",
         _status(repeated_visuals),
-        f"{len(repeated_visuals)} consecutive scene(s) may feel repetitive" if repeated_visuals else "No consecutive visual repetition detected",
+        f"{len(repeated_visuals)} scene(s) reuse or closely resemble an earlier visual" if repeated_visuals else "No repeated or closely related stock visuals detected",
         repeated_visuals,
     )
 
