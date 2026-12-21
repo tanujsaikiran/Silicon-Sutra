@@ -58,6 +58,28 @@ class HeavyJobTests(unittest.TestCase):
 
 
 class VisualRelevanceTests(unittest.TestCase):
+    def test_search_queries_include_only_scene_matched_product_entities(self):
+        project = {
+            "research": {
+                "entities": [
+                    {"name": "Orion Phone X", "type": "product"},
+                    {"name": "Northstar Robotics", "type": "company"},
+                ]
+            }
+        }
+        scene = {
+            "primary_search_query": "phone camera closeup",
+            "alternative_search_queries": ["smartphone lens assembly", "mobile device product"],
+            "visual_description": "The Orion Phone X camera module in a studio.",
+            "narration": "Orion Phone X introduces a new camera system.",
+        }
+
+        queries = visuals.build_queries(scene, project)
+
+        self.assertEqual(queries[0], "phone camera closeup")
+        self.assertEqual(queries[1], "Orion Phone X phone camera closeup")
+        self.assertNotIn("Northstar Robotics phone camera closeup", queries)
+
     def test_generic_query_overlap_cannot_select_an_unrelated_subject(self):
         scene = {
             "primary_search_query": "luxury electric car parked",
