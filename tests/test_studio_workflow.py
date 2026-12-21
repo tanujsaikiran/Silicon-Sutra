@@ -401,6 +401,34 @@ class CreativeQualityTests(unittest.TestCase):
         self.assertEqual(diversity["status"], "warn")
         self.assertEqual(diversity["issues"][0]["scene_id"], "s2")
 
+    def test_creative_report_detects_repetition_across_non_adjacent_scenes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = {
+                "id": "test-project",
+                "format": "reel",
+                "scenes": [
+                    {
+                        "scene_id": "s1",
+                        "visual": {"selected": {"asset_id": "factory-1", "title": "Semiconductor wafer factory production line machines"}},
+                    },
+                    {
+                        "scene_id": "s2",
+                        "visual": {"selected": {"asset_id": "city-1", "title": "Downtown city traffic intersection at night"}},
+                    },
+                    {
+                        "scene_id": "s3",
+                        "visual": {"selected": {"asset_id": "factory-2", "title": "Semiconductor wafer factory production line equipment"}},
+                    },
+                ],
+            }
+            with patch.object(qa.store, "project_dir", return_value=Path(directory)):
+                report = qa._creative_report(project, Path(directory) / "missing.mp4")
+
+        diversity = next(check for check in report["checks"] if check["id"] == "visual_diversity")
+        self.assertEqual(diversity["status"], "warn")
+        self.assertEqual(diversity["issues"][0]["scene_id"], "s3")
+        self.assertIn("earlier scene s1", diversity["issues"][0]["message"])
+
     def test_creative_report_flags_scenes_longer_than_twelve_seconds(self):
         with tempfile.TemporaryDirectory() as directory:
             project = {
