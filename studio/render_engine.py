@@ -396,6 +396,7 @@ def _render_scene_part(
         "caption_lines": layout.get("caption_lines", 0),
         "caption_font_sizes": layout.get("caption_font_sizes", []),
         "caption_events": layout.get("caption_events", 0),
+        "caption_y": layout.get("caption_y"),
         "headline_size": layout.get("headline_size"),
         "subtitle_fallback": bool(layout.get("subtitle_fallback")),
         "asset_id": asset.get("asset_id"),

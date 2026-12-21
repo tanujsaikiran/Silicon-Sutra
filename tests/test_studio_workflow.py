@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import HTTPException
+from PIL import Image, ImageDraw
 
 from studio import captions, editorial, jobs, qa, render_engine, server, visuals
 
@@ -139,6 +140,16 @@ class VisualRelevanceTests(unittest.TestCase):
 
 
 class CreativeQualityTests(unittest.TestCase):
+    def test_caption_region_metrics_detect_bright_backgrounds(self):
+        frame = Image.new("RGB", (320, 180), (12, 16, 24))
+        draw = ImageDraw.Draw(frame)
+        draw.rectangle((38, 118, 282, 132), fill=(245, 245, 245))
+
+        stats = qa._caption_region_stats(frame, 0.70)
+
+        self.assertGreaterEqual(stats["p90_luma"], 190)
+        self.assertGreaterEqual(stats["bright_ratio"], 0.18)
+
     def test_motion_uses_a_restrained_zoom_range(self):
         zoom_in, _, _ = render_engine._motion_expr("slow_push", 180, True)
         zoom_out, _, _ = render_engine._motion_expr("slow_pull", 180, False)
