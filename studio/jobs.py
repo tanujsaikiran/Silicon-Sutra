@@ -27,6 +27,22 @@ _HEAVY_LOCK = threading.Lock()
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
 _MAX_JOBS = 120
+_CURRENT_JOB = threading.local()
+
+
+class JobCancelled(Exception):
+    """Raised when a user requests that the current background job stop."""
+
+
+def check_cancelled() -> None:
+    job_id = getattr(_CURRENT_JOB, "id", None)
+    if not job_id:
+        return
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        cancel_event = job.get("_cancel") if job else None
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelled("Stopped by user")
 
 VISUAL_ISSUE_CODES = {
     "visual_missing",
@@ -82,12 +98,13 @@ def submit_job(
         "result": None,
         "_heavy": heavy,
         "_done": threading.Event(),
+        "_cancel": threading.Event(),
     }
     with _JOBS_LOCK:
         _JOBS[job_id] = job
         if len(_JOBS) > _MAX_JOBS:
             finished = sorted(
-                (item for item in _JOBS.values() if item["status"] in {"done", "failed"}),
+                (item for item in _JOBS.values() if item["status"] in {"done", "failed", "cancelled"}),
                 key=lambda item: item.get("finished_at") or 0,
             )
             for stale in finished[: max(0, len(_JOBS) - _MAX_JOBS)]:
@@ -97,16 +114,20 @@ def submit_job(
         _update(job_id, progress=max(0, min(100, int(pct))), **({"message": text} if text else {}))
 
     def worker() -> None:
+        _CURRENT_JOB.id = job_id
         _update(job_id, status="queued")
         lock = _HEAVY_LOCK if heavy else None
         started = False
         try:
             if lock is not None and not lock.acquire(blocking=False):
                 _update(job_id, status="queued", message="Waiting for the active render/voice job to finish")
-                lock.acquire()
+                while not lock.acquire(timeout=0.2):
+                    check_cancelled()
             started = True
+            check_cancelled()
             _update(job_id, status="running", started_at=time.time(), message=message, progress=max(1, job["progress"]))
             result = fn(progress)
+            check_cancelled()
             _update(
                 job_id,
                 status="done",
@@ -115,6 +136,25 @@ def submit_job(
                 finished_at=time.time(),
                 message="Completed",
             )
+        except JobCancelled:
+            _update(
+                job_id,
+                status="cancelled",
+                finished_at=time.time(),
+                message="Stopped by user",
+            )
+            if project_id:
+                store.update_project(
+                    project_id,
+                    lambda item: item.update(
+                        {
+                            "status": "stopped",
+                            "stage": "stopped",
+                            "stage_message": "Stopped by user",
+                            "error": None,
+                        }
+                    ),
+                )
         except Exception as exc:  # noqa: BLE001 - jobs must surface all failures
             detail = str(exc) or exc.__class__.__name__
             _update(
@@ -141,6 +181,8 @@ def submit_job(
                 except Exception:
                     pass
         finally:
+            if hasattr(_CURRENT_JOB, "id"):
+                del _CURRENT_JOB.id
             if lock is not None and started:
                 lock.release()
             with _JOBS_LOCK:
@@ -174,6 +216,17 @@ def list_jobs(project_id: str | None = None, limit: int = 20) -> list[dict[str, 
         jobs = [_public_job(job) for job in _JOBS.values() if project_id is None or job["project_id"] == project_id]
     jobs.sort(key=lambda item: item["created_at"], reverse=True)
     return jobs[:limit]
+
+
+def request_stop(project_ids: set[str]) -> list[str]:
+    """Request cancellation of all queued or running jobs for the projects."""
+    stopped: list[str] = []
+    with _JOBS_LOCK:
+        for job in _JOBS.values():
+            if job["project_id"] in project_ids and job["status"] in {"queued", "running"}:
+                job["_cancel"].set()
+                stopped.append(job["id"])
+    return stopped
 
 
 # --- Timeline helpers ----------------------------------------------------------
@@ -316,18 +369,329 @@ def refresh_timeline(project_id: str, status: str | None = None) -> dict[str, An
 # --- Editorial jobs --------------------------------------------------------------
 
 
-def research_job(project_id: str, force: bool = False, progress: Callable[[int, str], None] | None = None) -> dict[str, Any]:
+def _resolve_search_request(project_id: str, report: Callable[[int, str], None]) -> dict[str, Any]:
     project = store.load_project(project_id)
+    if project.get("request_mode") != "search" or project.get("search_resolved"):
+        return project
+    request_text = str(project.get("search_request") or project.get("topic") or "").strip()
+    report(3, "Searching trending topics online")
+    store.set_stage(project_id, "research", 3, "Searching trending topics online", status="researching")
+    discovery = editorial.discover_trending_topics(request_text, limit=6)
+    best_topic = str(discovery.get("best_topic") or request_text).strip() or request_text
+    top_urls = [
+        str(item.get("url") or "").strip()
+        for item in (discovery.get("candidates") or [])[:2]
+        if str(item.get("url") or "").strip().startswith(("http://", "https://"))
+    ]
 
+    def mutate(item: dict[str, Any]) -> None:
+        item["topic"] = best_topic
+        item["search_resolved"] = True
+        item["search_discovery"] = discovery
+        if not item.get("sources_input") and top_urls:
+            item["sources_input"] = top_urls
+
+    store.update_project(project_id, mutate)
+    store.log(project_id, "research", f"Trending search selected topic: {best_topic}", data={"request": request_text})
+    return store.load_project(project_id)
+
+
+def research_job(project_id: str, force: bool = False, progress: Callable[[int, str], None] | None = None) -> dict[str, Any]:
     def report(pct: int, text: str) -> None:
         if progress:
             progress(pct, text)
 
+    project = _resolve_search_request(project_id, report)
     report(10, "Collecting sources")
     store.set_stage(project_id, "research", 10, "Collecting sources", status="researching")
     research = editorial.research_topic(project, force=force)
     report(100, "Research ready")
-    return {"key_facts": len(research.get("key_facts") or []), "sources": len(research.get("sources") or []), "quality": research.get("quality")}
+    return {"key_facts": len(research.get("key_facts") or []), "sources": len(research.get("sources") or []), "quality": research.get("quality"), "topic": project.get("topic")}
+
+
+def auto_pipeline_job(
+    project_id: str,
+    progress: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Run the full pipeline automatically from search/research through Render & QA.
+
+    Does not pause for manual approval between sections. After completion, the user
+    can still visit any section (Script, Storyboard, Voice, Timeline, Render) to
+    adjust that stage and re-run only what changed.
+    """
+    def report(pct: int, text: str) -> None:
+        check_cancelled()
+        if progress:
+            progress(max(0, min(100, int(pct))), text)
+
+    # 1. Search / resolve trending topic if needed (0–8%)
+    check_cancelled()
+    project = _resolve_search_request(project_id, report)
+
+    # 2. Research (8–18%)
+    if not project.get("research"):
+        report(8, "Collecting sources & building factual brief")
+        store.set_stage(project_id, "research", 8, f"Researching: {project['topic']}", status="researching")
+        editorial.research_topic(project)
+        check_cancelled()
+        project = store.load_project(project_id)
+
+    # 3. Script + fact audit (18–32%)
+    if not project.get("scenes"):
+        report(18, "Writing script and scene plan")
+        store.set_stage(project_id, "script", 18, "Writing script and scene plan", status="scripting")
+        editorial.generate_script(project)
+        check_cancelled()
+        report(28, "Fact-checking script")
+        try:
+            editorial.audit_script(store.load_project(project_id))
+            check_cancelled()
+        except Exception as exc:  # noqa: BLE001 - audit is best-effort
+            store.log(project_id, "audit", f"Fact audit skipped: {exc}", "warn")
+        project = store.load_project(project_id)
+
+    scenes = project.get("scenes") or []
+    if not scenes:
+        raise ValueError("Script generation produced no scenes")
+
+    # 4. Visual search for all scenes (32–52%)
+    missing_visuals = any(not isinstance((scene.get("visual") or {}).get("selected"), dict) for scene in scenes)
+    if missing_visuals:
+        report(32, "Searching visuals for every scene")
+        store.set_stage(project_id, "visuals", 32, "Searching visuals for every scene", status="searching")
+        visuals.search_all(project)
+        check_cancelled()
+        project = store.load_project(project_id)
+
+    # 5. Auto-approve storyboard for this automated run
+    store.update_project(
+        project_id,
+        lambda item: item.update(
+            {
+                "approval": {"approved": True, "approved_at": now_iso(), "auto": True},
+                "error": None,
+            }
+        ),
+    )
+    store.log(project_id, "approval", "Storyboard auto-approved by automated pipeline")
+
+    # 6. Voice synthesis + timeline (52–74%)
+    needs_voice = any(not scene.get("voice") for scene in (store.load_project(project_id).get("scenes") or []))
+    if needs_voice:
+        check_cancelled()
+        report(52, "Synthesizing narration")
+        voice_job(
+            project_id,
+            progress=lambda pct, text: report(52 + int(22 * max(0, min(100, pct)) / 100), text),
+        )
+    else:
+        refresh_timeline(project_id, status="timeline_ready")
+
+    # 7. Render master video + automated QA (74–100%)
+    check_cancelled()
+    report(74, "Rendering master video")
+    outcome = render_job(
+        project_id,
+        progress=lambda pct, text: report(74 + int(26 * max(0, min(100, pct)) / 100), text),
+    )
+    final_project = store.load_project(project_id)
+    store.log(
+        project_id,
+        "pipeline",
+        f"Automated pipeline completed through Render & QA ({(outcome.get('qa') or {}).get('status')})",
+    )
+    report(100, f"Render complete · QA {(outcome.get('qa') or {}).get('status', 'done')}")
+    return {
+        "topic": final_project.get("topic"),
+        **outcome,
+    }
+
+
+def _batch_candidates(discovery: dict[str, Any], limit: int = 3) -> list[dict[str, Any]]:
+    """Select distinct, source-backed headlines for the short-video package."""
+    candidates: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    seen_topics: set[str] = set()
+
+    def add(item: dict[str, Any]) -> None:
+        topic = str(item.get("topic") or item.get("title") or "").strip()
+        url = str(item.get("url") or "").strip()
+        topic_key = topic.casefold()
+        if topic and url.startswith(("http://", "https://")) and url not in seen_urls and topic_key not in seen_topics:
+            candidates.append({**item, "topic": topic, "url": url})
+            seen_urls.add(url)
+            seen_topics.add(topic_key)
+
+    for candidate in discovery.get("candidates") or []:
+        if isinstance(candidate, dict):
+            add(candidate)
+    for source in discovery.get("sources") or []:
+        if isinstance(source, dict):
+            add(source)
+        if len(candidates) >= limit:
+            break
+    if len(candidates) < limit:
+        raise ValueError(f"Only found {len(candidates)} distinct current news stories; need {limit} to create the short-video set.")
+    return candidates[:limit]
+
+
+def batch_pipeline_job(
+    project_id: str,
+    progress: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Create and render three news Shorts followed by a multi-story long video."""
+    root = store.load_project(project_id)
+    request_text = str(root.get("search_request") or root.get("topic") or "").strip()
+    if not request_text:
+        raise ValueError("A topic or search request is required for the video package")
+
+    check_cancelled()
+    discovery = editorial.discover_trending_topics(request_text, limit=8)
+    candidates = _batch_candidates(discovery)
+    source_urls: list[str] = []
+    for item in candidates:
+        url = str(item.get("url") or "").strip()
+        if url.startswith(("http://", "https://")) and url not in source_urls:
+            source_urls.append(url)
+        if len(source_urls) == 6:
+            break
+    for url in root.get("sources_input") or []:
+        clean_url = str(url).strip()
+        if clean_url.startswith(("http://", "https://")) and clean_url not in source_urls:
+            source_urls.append(clean_url)
+        if len(source_urls) == 6:
+            break
+    for item in discovery.get("sources") or []:
+        url = str(item.get("url") or "").strip()
+        if url.startswith(("http://", "https://")) and url not in source_urls:
+            source_urls.append(url)
+        if len(source_urls) == 6:
+            break
+
+    long_topic = f"{discovery.get('focus') or request_text} news roundup".strip()
+    long_instructions = "\n\n".join(
+        part
+        for part in (
+            str(root.get("instructions") or "").strip(),
+            "Cover multiple distinct recent news stories from the supplied sources. Include substantially more stories and context than any individual Short; clearly separate stories and do not invent facts.",
+        )
+        if part
+    )
+    store.update_project(
+        project_id,
+        lambda item: item.update(
+            {
+                "topic": long_topic,
+                "request_mode": "topic",
+                "search_resolved": True,
+                "format": "long",
+                "target_duration": max(300, min(420, int(item.get("target_duration") or 360))),
+                "sources_input": source_urls,
+                "instructions": long_instructions,
+                "batch_candidates": candidates,
+                "batch_projects": [],
+                "error": None,
+            }
+        ),
+    )
+
+    projects: list[dict[str, Any]] = []
+    for index, candidate in enumerate(candidates, 1):
+        short = store.create_project(
+            topic=candidate["topic"],
+            fmt="short",
+            tone=str(root.get("tone") or "authoritative"),
+            target_duration=50,
+            sources=[candidate["url"]],
+            instructions="\n\n".join(
+                part
+                for part in (
+                    str(root.get("instructions") or "").strip(),
+                    "Cover only this news story. Target 120-140 spoken words for a video around 50 seconds, and keep the finished video at or under 60 seconds.",
+                )
+                if part
+            ),
+            request_mode="topic",
+            video_pack="single",
+            batch_root_id=project_id,
+        )
+        short["batch_index"] = index
+        short["batch_story"] = candidate
+        store.save_project(short)
+        projects.append(short)
+
+    store.update_project(
+        project_id,
+        lambda item: item.update(
+            {
+                "batch_root_id": project_id,
+                "batch_candidates": candidates,
+                "batch_projects": [project["id"] for project in projects] + [project_id],
+            }
+        ),
+    )
+
+    all_project_ids = [project["id"] for project in projects] + [project_id]
+    try:
+        total = len(all_project_ids)
+        for index, video in enumerate([*projects, store.load_project(project_id)]):
+            check_cancelled()
+            label = "long roundup" if video["id"] == project_id else f"Short {index + 1} of 3"
+            base = int(index * 100 / total)
+            store.set_stage(
+                project_id,
+                "batch",
+                base,
+                f"Creating {label}: {video['topic']}",
+                status="researching",
+            )
+
+            def report_child(pct: int, text: str, offset: int = base, name: str = label) -> None:
+                check_cancelled()
+                aggregate = min(99, offset + int(max(0, min(100, pct)) / total))
+                store.set_stage(project_id, "batch", aggregate, f"{name} · {text}", status="researching")
+                if progress:
+                    progress(aggregate, f"{name} · {text}")
+
+            auto_pipeline_job(video["id"], progress=report_child)
+            check_cancelled()
+        final_project = store.load_project(project_id)
+        final_status = "ready" if (final_project.get("qa") or {}).get("status") in {"pass", "warn"} else "qa_failed"
+        store.update_project(
+            project_id,
+            lambda item: item.update(
+                {
+                    "batch_completed": all_project_ids,
+                    "batch_status": "done",
+                    "status": final_status,
+                    "stage": "batch",
+                    "progress": 100,
+                    "stage_message": "All four videos are ready",
+                }
+            ),
+        )
+        return {
+            "projects": all_project_ids,
+            "shorts": [project["id"] for project in projects],
+            "long": project_id,
+        }
+    except JobCancelled:
+        for video_id in all_project_ids:
+            video = store.load_project(video_id)
+            if video.get("status") not in {"ready", "qa_failed", "failed"}:
+                store.update_project(
+                    video_id,
+                    lambda item: item.update(
+                        {
+                            "status": "stopped",
+                            "stage": "stopped",
+                            "stage_message": "Stopped by user",
+                            "error": None,
+                        }
+                    ),
+                )
+        store.update_project(project_id, lambda item: item.update({"batch_status": "stopped"}))
+        raise
 
 
 def script_job(
@@ -468,6 +832,7 @@ def voice_job(
     progress: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     def report(pct: int, text: str) -> None:
+        check_cancelled()
         if progress:
             progress(pct, text)
 
@@ -491,6 +856,7 @@ def voice_job(
     selected = [scene for scene in scenes if targets is None or scene.get("scene_id") in targets]
     total = len(selected)
     for index, scene in enumerate(selected):
+        check_cancelled()
         scene_id = scene["scene_id"]
         narration = str(scene.get("narration") or "").strip()
         if not narration:
@@ -598,6 +964,7 @@ def _ensure_visuals(project: dict[str, Any], progress: Callable[[int, str], None
     scenes = project.get("scenes") or []
     changed = False
     for index, scene in enumerate(scenes):
+        check_cancelled()
         selected = (scene.get("visual") or {}).get("selected")
         needs = True
         if isinstance(selected, dict) and selected.get("asset_id"):
@@ -631,6 +998,7 @@ def render_job(
     progress: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     def report(pct: int, text: str) -> None:
+        check_cancelled()
         if progress:
             progress(pct, text)
 
@@ -638,6 +1006,13 @@ def render_job(
     scenes = project.get("scenes") or []
     if not scenes:
         raise ValueError("Generate a script before rendering")
+    review_issues = editorial._review_script_coherence(
+        project, project.get("research") or {}, scenes
+    )
+    if review_issues:
+        message = "Script failed editorial coherence review: " + "; ".join(review_issues)
+        store.log(project_id, "script", message, "error")
+        raise ValueError(message)
     if scene_ids:
         known = {scene.get("scene_id") for scene in scenes}
         unknown = [sid for sid in scene_ids if sid not in known]
@@ -659,6 +1034,7 @@ def render_job(
         only_scene_ids=scene_ids,
         progress=render_progress,
     )
+    check_cancelled()
     report(92, "Running quality gate")
     fresh = store.load_project(project_id)
     summary = qa.run_qa(fresh, progress=lambda pct, text: report(92 + int(8 * pct / 100), text))
@@ -757,13 +1133,18 @@ def qa_regenerate_job(
 def export_job(
     project_id: str,
     platform: str = "instagram",
+    platforms: list[str] | None = None,
     title: str | None = None,
     caption: str | None = None,
     tags: list[str] | None = None,
     privacy: str = "private",
     upload: bool = False,
+    browser_upload: bool = False,
+    browser: str = "chrome",
     progress: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
+    from studio import browser_upload as browser_upload_mod
+
     def report(pct: int, text: str) -> None:
         if progress:
             progress(pct, text)
@@ -783,14 +1164,27 @@ def export_job(
     export_slug = slug(export_title, 48)
     description = str(caption or script.get("description") or script.get("hook") or "").strip()
     tag_list = [str(tag).strip().lstrip("#") for tag in (tags if tags is not None else script.get("tags") or []) if str(tag).strip()]
-    platform = (platform or "instagram").strip().lower()
+    target_platforms = browser_upload_mod.normalize_platforms(platforms if platforms else platform, fallback=platform)
+    primary_platform = target_platforms[0]
     exports_dir = project_dir / "exports"
     exports_dir.mkdir(parents=True, exist_ok=True)
-    report(20, "Copying master video")
+    report(15, "Copying master video and thumbnail")
     video_path = exports_dir / f"{export_slug}.mp4"
     if video_path.resolve() != final.resolve():
         shutil.copy2(final, video_path)
-    report(60, "Building publishing metadata")
+
+    # Copy custom thumbnail (if uploaded) or rendered thumbnail so all platforms receive it.
+    custom_thumb = store.project_file(project_id, render.get("custom_thumbnail"))
+    rendered_thumb = store.project_file(project_id, render.get("thumbnail") or "render/thumb.jpg")
+    source_thumb = custom_thumb if (custom_thumb and custom_thumb.exists()) else rendered_thumb
+    thumb_path: Path | None = None
+    if source_thumb and source_thumb.exists():
+        ext = source_thumb.suffix.lower() if source_thumb.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"} else ".jpg"
+        thumb_path = exports_dir / f"{export_slug}_thumb{ext}"
+        if thumb_path.resolve() != source_thumb.resolve():
+            shutil.copy2(source_thumb, thumb_path)
+
+    report(45, "Building publishing metadata")
 
     # Attribution + source provenance for the export.
     credits: dict[str, dict[str, Any]] = {}
@@ -811,21 +1205,21 @@ def export_job(
         for source in (project.get("research") or {}).get("sources") or []
     ]
     aspect = "9:16" if project.get("format") != "long" else "16:9"
-    platform_hint = {
-        "instagram": "Instagram Reels · 1080×1920 · H.264/AAC",
-        "youtube": "YouTube Shorts · 1080×1920 · H.264/AAC",
-        "tiktok": "TikTok · 1080×1920 · H.264/AAC",
-    }.get(platform, f"{platform} · {aspect}")
+    platform_hint = " · ".join(
+        browser_upload_mod.PLATFORM_LABELS.get(p, p) for p in target_platforms
+    ) + f" · {aspect}"
+    hashtags = ["#" + re.sub(r"[^A-Za-z0-9_]", "", tag) for tag in tag_list if re.sub(r"[^A-Za-z0-9_]", "", tag)]
     metadata: dict[str, Any] = {
         "id": export_slug,
         "project_id": project_id,
         "title": export_title,
-        "platform": platform,
+        "platform": primary_platform,
+        "platforms": target_platforms,
         "platform_hint": platform_hint,
         "privacy": privacy if privacy in {"private", "unlisted", "public"} else "private",
         "description": description,
         "tags": tag_list,
-        "hashtags": ["#" + re.sub(r"[^A-Za-z0-9_]", "", tag) for tag in tag_list if re.sub(r"[^A-Za-z0-9_]", "", tag)],
+        "hashtags": hashtags,
         "video": {
             "file": video_path.name,
             "width": render.get("width"),
@@ -834,6 +1228,7 @@ def export_job(
             "duration": render.get("duration"),
             "size": video_path.stat().st_size,
         },
+        "thumbnail_file": thumb_path.name if thumb_path else None,
         "qa": {"status": summary.get("status"), "score": summary.get("score")},
         "creative_quality": summary.get("creative_report") or {
             "status": "not_run",
@@ -845,11 +1240,14 @@ def export_job(
         "credits": list(credits.values()),
         "youtube_uploaded": False,
         "youtube_video_id": None,
+        "browser_upload": None,
+        "upload_results": [],
         "created_at": now_iso(),
     }
-    store.log(project_id, "export", f"Export prepared: {video_path.name} ({platform})")
-    if upload and platform == "youtube":
-        report(75, "Uploading to YouTube")
+    store.log(project_id, "export", f"Export prepared: {video_path.name} ({', '.join(target_platforms)})")
+
+    if upload and "youtube" in target_platforms and not browser_upload:
+        report(70, "Uploading to YouTube via API")
         try:
             import youtube_upload
 
@@ -857,7 +1255,7 @@ def export_job(
                 {
                     "id": export_slug,
                     "title": export_title,
-                    "description": description + ("\n\n" + " ".join(metadata["hashtags"]) if metadata["hashtags"] else ""),
+                    "description": browser_upload_mod.format_caption(description, hashtags),
                     "tags": tag_list,
                     "privacy": metadata["privacy"],
                     "kind": "short" if project.get("format") != "long" else "long",
@@ -866,8 +1264,65 @@ def export_job(
             )
             metadata["youtube_uploaded"] = bool(video_id)
             metadata["youtube_video_id"] = video_id
+            metadata["upload_results"].append(
+                {
+                    "platform": "youtube",
+                    "label": "YouTube",
+                    "status": "uploaded" if video_id else "failed",
+                    "mode": "api",
+                    "url": video_id,
+                    "message": f"Uploaded to YouTube: {video_id}" if video_id else "YouTube API upload did not return a URL.",
+                }
+            )
         except Exception as exc:  # noqa: BLE001 - surface upload failure to the UI
             raise RuntimeError(f"YouTube upload failed: {exc}") from exc
+
+    if browser_upload:
+        report(78, f"Launching {browser.title()} for {', '.join(browser_upload_mod.PLATFORM_LABELS.get(p, p) for p in target_platforms)}")
+        outcome = browser_upload_mod.upload_with_browser(
+            target_platforms,
+            browser=browser,
+            video_path=video_path,
+            thumb_path=thumb_path,
+            title=export_title,
+            description=description,
+            hashtags=hashtags,
+            tags=tag_list,
+            exports_dir=exports_dir,
+            privacy=metadata["privacy"],
+        )
+        metadata["browser_upload"] = {
+            "browser": outcome["browser"],
+            "mode": outcome["mode"],
+            "clipboard_copied": outcome["clipboard_copied"],
+            "folder_revealed": outcome["folder_revealed"],
+            "upload_pack_file": outcome["upload_pack_file"],
+        }
+        metadata["upload_results"].extend(outcome["results"])
+        youtube_result = next(
+            (item for item in outcome["results"] if item.get("platform") == "youtube"),
+            None,
+        )
+        metadata["youtube_uploaded"] = bool(youtube_result and youtube_result.get("status") == "uploaded")
+        store.log(
+            project_id,
+            "export",
+            f"Browser upload launched ({outcome['browser']}, {outcome['mode']}) for {', '.join(target_platforms)}",
+        )
+    else:
+        pack_path = browser_upload_mod.write_upload_pack(
+            exports_dir,
+            platforms=target_platforms,
+            title=export_title,
+            description=description,
+            hashtags=hashtags,
+            tags=tag_list,
+            video_path=video_path,
+            thumb_path=thumb_path,
+            privacy=metadata["privacy"],
+        )
+        metadata["upload_pack_file"] = pack_path.name
+
     (exports_dir / "metadata.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
     (exports_dir / "creative_quality.json").write_text(
         json.dumps(metadata["creative_quality"], indent=2, ensure_ascii=False),
@@ -877,6 +1332,8 @@ def export_job(
         **metadata,
         "video_path": store.relative_path(video_path),
         "video_url": f"/api/projects/{project_id}/exports/{video_path.name}",
+        "thumbnail_url": f"/api/projects/{project_id}/exports/{thumb_path.name}" if thumb_path else None,
+        "upload_pack_url": f"/api/projects/{project_id}/exports/upload_pack.txt",
         "creative_quality_url": f"/api/projects/{project_id}/exports/creative_quality.json",
     }
     def mutate(item: dict[str, Any]) -> None:
@@ -885,11 +1342,15 @@ def export_job(
             item["status"] = "ready"
         item["stage"] = "export"
         item["progress"] = 100
-        item["stage_message"] = "Export ready for publishing"
+        item["stage_message"] = (
+            f"Upload attempted in {browser.title()} for {len(target_platforms)} site(s)"
+            if browser_upload
+            else "Export ready for publishing"
+        )
         item["error"] = None
 
     store.update_project(project_id, mutate)
-    report(100, "Export ready")
+    report(100, "Ready")
     return project_meta
 
 

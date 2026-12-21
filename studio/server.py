@@ -13,12 +13,12 @@ import shutil
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import Body, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 import config
-from studio import editorial, gemini, jobs, qa, store, visuals
+from studio import browser_upload, editorial, gemini, jobs, qa, stickers, store, visuals
 from studio.util import now_iso
 
 APP_VERSION = "2.0.0"
@@ -137,10 +137,15 @@ def _config_public() -> dict[str, Any]:
         ],
         "tones": ["authoritative", "conversational", "analytical", "urgent"],
         "platforms": [
-            {"id": "instagram", "label": "Instagram Reels"},
-            {"id": "youtube", "label": "YouTube Shorts"},
-            {"id": "tiktok", "label": "TikTok"},
+            {"id": "instagram", "label": "Instagram"},
+            {"id": "youtube", "label": "YouTube"},
+            {"id": "rumble", "label": "Rumble"},
         ],
+        "browser_upload": {
+            "playwright": browser_upload.is_playwright_available(),
+            "safari_automation": browser_upload.is_safari_automation_available(),
+            "browsers": browser_upload.available_browsers(),
+        },
         "voice": {"identity": "Myyownvoice", "engine": "xtts", "locked": True},
     }
 
@@ -162,6 +167,34 @@ def health() -> dict[str, Any]:
 @app.get("/api/config")
 def get_config() -> dict[str, Any]:
     return _config_public()
+
+
+@app.get("/api/stickers")
+def get_stickers() -> dict[str, Any]:
+    return stickers.public_catalogue()
+
+
+@app.get("/api/stickers/{sticker_id}/preview")
+def get_sticker_preview(
+    sticker_id: str,
+    animation_type: str = Query("fade_in"),
+    sequence_id: str = Query("none"),
+) -> Response:
+    if sticker_id not in stickers.STICKERS:
+        raise HTTPException(status_code=404, detail=f"Sticker not found: {sticker_id}")
+    try:
+        content = stickers.preview_gif_bytes(
+            sticker_id,
+            animation_type,
+            sequence_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return Response(
+        content=content,
+        media_type="image/gif",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 @app.get("/api/dashboard")
@@ -215,6 +248,16 @@ def list_projects(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
     return {"projects": items, "count": len(items)}
 
 
+@app.post("/api/topics/discover")
+def post_discover_topics(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    query = str(payload.get("query") or "").strip()
+    try:
+        limit = max(1, min(8, int(payload.get("limit") or 6)))
+    except (TypeError, ValueError):
+        limit = 6
+    return editorial.discover_trending_topics(query, limit=limit)
+
+
 @app.post("/api/projects", status_code=201)
 def create_project(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     sources = payload.get("sources")
@@ -223,13 +266,22 @@ def create_project(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     if not isinstance(sources, list):
         sources = []
     sources = [str(item).strip() for item in sources if str(item).strip() and re.match(r"^https?://", str(item).strip())][:6]
+    request_mode = str(payload.get("request_mode") or payload.get("mode") or "topic").strip().lower()
+    if request_mode not in {"search", "topic"}:
+        request_mode = "topic"
+    video_pack = str(payload.get("video_pack") or "single").strip().lower()
+    if video_pack not in {"single", "default"}:
+        raise ValueError("video_pack must be 'single' or 'default'")
     project = store.create_project(
-        topic=str(payload.get("topic") or ""),
-        fmt=str(payload.get("format") or "reel"),
+        topic=str(payload.get("topic") or payload.get("search_request") or ""),
+        fmt="long" if video_pack == "default" else str(payload.get("format") or "reel"),
         tone=str(payload.get("tone") or "authoritative"),
-        target_duration=int(payload.get("target_duration") or 55),
+        target_duration=360 if video_pack == "default" else int(payload.get("target_duration") or 55),
         sources=sources,
         instructions=str(payload.get("instructions") or ""),
+        request_mode=request_mode,
+        search_request=str(payload.get("search_request") or ""),
+        video_pack=video_pack,
     )
     return {"project": project_view(project)}
 
@@ -344,10 +396,16 @@ def patch_project(project_id: str, payload: dict[str, Any] = Body(...)) -> dict[
 
 @app.delete("/api/projects/{project_id}")
 def delete_project(project_id: str) -> dict[str, Any]:
-    _project_or_404(project_id)
-    busy = [job for job in jobs.list_jobs(project_id, limit=10) if job["status"] in {"queued", "running"}]
+    project = _project_or_404(project_id)
+    batch_root_id = str(project.get("batch_root_id") or project_id)
+    root = _project_or_404(batch_root_id)
+    related_ids = set(root.get("batch_projects") or []) | {batch_root_id, project_id}
+    busy = [
+        job for job in jobs.list_jobs(limit=120)
+        if job["project_id"] in related_ids and job["status"] in {"queued", "running"}
+    ]
     if busy:
-        raise HTTPException(status_code=409, detail="A job is still running for this project. Wait for it to finish before deleting.")
+        raise HTTPException(status_code=409, detail="A job is still running for this video package. Stop it or wait for it to finish before deleting.")
     store.delete_project(project_id)
     return {"deleted": project_id}
 
@@ -363,6 +421,48 @@ def post_research(project_id: str, payload: dict[str, Any] = Body(default={})) -
         lambda progress: jobs.research_job(project_id, force=force, progress=progress),
         heavy=False, message="Researching topic",
     )
+
+
+@app.post("/api/projects/{project_id}/auto-run", status_code=202)
+def post_auto_run(project_id: str) -> dict[str, Any]:
+    project = _project_or_404(project_id)
+    active = [
+        job for job in jobs.list_jobs(project_id, limit=120)
+        if job["status"] in {"queued", "running"} and job["kind"] in {"auto_run", "video_pack", "render", "voice"}
+    ]
+    if active:
+        raise HTTPException(status_code=409, detail="An automated pipeline, voice, or render job is already running for this project.")
+    if project.get("video_pack") == "default":
+        return _submit(
+            project_id, "video_pack",
+            lambda progress: jobs.batch_pipeline_job(project_id, progress=progress),
+            heavy=True, message="Finding three current stories, then creating three Shorts and one long roundup",
+        )
+    return _submit(
+        project_id, "auto_run",
+        lambda progress: jobs.auto_pipeline_job(project_id, progress=progress),
+        heavy=True, message="Running automated pipeline through Render & QA",
+    )
+
+
+@app.post("/api/projects/{project_id}/stop")
+def post_stop_project(project_id: str) -> dict[str, Any]:
+    project = _project_or_404(project_id)
+    batch_root_id = str(project.get("batch_root_id") or project_id)
+    root = _project_or_404(batch_root_id)
+    related_ids = set(root.get("batch_projects") or []) | {batch_root_id, project_id}
+    stopped_jobs = jobs.request_stop(related_ids)
+    if not stopped_jobs:
+        raise HTTPException(status_code=409, detail="There is no active job to stop for this project.")
+    for related_id in related_ids:
+        try:
+            store.update_project(
+                related_id,
+                lambda item: item.update({"stage_message": "Stop requested — finishing the current operation"}),
+            )
+        except FileNotFoundError:
+            continue
+    return {"stopping": True, "jobs": stopped_jobs, "batch_root_id": batch_root_id}
 
 
 @app.post("/api/projects/{project_id}/script", status_code=202)
@@ -412,6 +512,41 @@ def patch_scene(project_id: str, scene_id: str, payload: dict[str, Any] = Body(.
     fresh = store.load_project(project_id)
     updated = next(s for s in fresh["scenes"] if s["scene_id"] == scene_id)
     return {"scene": _public_scene(project_id, updated), "project": project_view(fresh)}
+
+
+@app.post("/api/projects/{project_id}/scenes/{scene_id}/sticker/regenerate")
+def post_sticker_regenerate(project_id: str, scene_id: str) -> dict[str, Any]:
+    project = _project_or_404(project_id)
+    scene = next(
+        (item for item in project.get("scenes") or [] if item.get("scene_id") == scene_id),
+        None,
+    )
+    if scene is None:
+        raise HTTPException(status_code=404, detail=f"Scene not found: {scene_id}")
+    metadata = scene.get("visual_metadata") or {}
+    current_id = str(metadata.get("sticker_id") or "none")
+    candidate = stickers.select_fallback(
+        scene,
+        str(project.get("topic") or ""),
+        {current_id} if current_id != "none" else set(),
+    )
+    if candidate is None:
+        raise ValueError(f"No alternate catalogue illustration matches {scene_id}")
+    updated_metadata = {
+        **metadata,
+        "sticker_id": candidate.sticker_id,
+        "sticker_category": candidate.category,
+        "animation_type": candidate.animation,
+        "primary_concept": candidate.label,
+        "topic_keywords": list(candidate.keywords[:5]),
+        "sequence_id": "none",
+        "enabled": True,
+    }
+    return patch_scene(
+        project_id,
+        scene_id,
+        {"visual_metadata": updated_metadata},
+    )
 
 
 @app.post("/api/projects/{project_id}/scenes/{scene_id}/regenerate", status_code=202)
@@ -617,6 +752,37 @@ def post_qa_regenerate(project_id: str, payload: dict[str, Any] = Body(default={
     )
 
 
+@app.post("/api/projects/{project_id}/export/thumbnail")
+async def post_export_thumbnail(project_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
+    _project_or_404(project_id)
+    suffix = Path(file.filename or "thumb.jpg").suffix.lower()
+    if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
+        raise HTTPException(status_code=400, detail="Thumbnail must be a .jpg, .jpeg, .png, or .webp image.")
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded thumbnail file is empty.")
+    if len(data) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Thumbnail must be under 10 MB.")
+    render_dir = store.project_dir(project_id) / "render"
+    render_dir.mkdir(parents=True, exist_ok=True)
+    target = render_dir / f"custom_thumb{suffix}"
+    target.write_bytes(data)
+
+    def mutate(item: dict[str, Any]) -> None:
+        render = dict(item.get("render") or {})
+        render["custom_thumbnail"] = store.relative_path(target)
+        render["custom_thumbnail_updated_at"] = now_iso()
+        item["render"] = render
+
+    store.update_project(project_id, mutate)
+    store.log(project_id, "export", f"Custom thumbnail uploaded: {target.name}")
+    return {
+        "thumbnail_url": f"/api/projects/{project_id}/file/thumb?t={int(__import__('time').time())}",
+        "file": target.name,
+        "project": project_view(store.load_project(project_id)),
+    }
+
+
 @app.post("/api/projects/{project_id}/export", status_code=202)
 def post_export(project_id: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
     project = _project_or_404(project_id)
@@ -627,6 +793,11 @@ def post_export(project_id: str, payload: dict[str, Any] = Body(default={})) -> 
     if (project.get("qa") or {}).get("status") == "fail":
         raise HTTPException(status_code=409, detail="QA has blocking issues. Regenerate the failed scenes before exporting.")
     platform = str(payload.get("platform") or "instagram")
+    raw_platforms = payload.get("platforms")
+    if isinstance(raw_platforms, list):
+        platforms = [str(p).strip().lower() for p in raw_platforms if str(p).strip()]
+    else:
+        platforms = None
     title = payload.get("title")
     caption = payload.get("caption")
     tags = payload.get("tags")
@@ -636,10 +807,26 @@ def post_export(project_id: str, payload: dict[str, Any] = Body(default={})) -> 
         tags = None
     privacy = str(payload.get("privacy") or "private")
     upload = bool(payload.get("upload"))
+    use_browser_upload = bool(payload.get("browser_upload"))
+    browser = str(payload.get("browser") or "chrome").strip().lower()
+    if browser not in {"chrome", "safari"}:
+        browser = "chrome"
     return _submit(
         project_id, "export",
-        lambda progress: jobs.export_job(project_id, platform=platform, title=title, caption=caption, tags=tags, privacy=privacy, upload=upload, progress=progress),
-        heavy=True, message="Preparing export",
+        lambda progress: jobs.export_job(
+            project_id,
+            platform=platform,
+            platforms=platforms,
+            title=title,
+            caption=caption,
+            tags=tags,
+            privacy=privacy,
+            upload=upload,
+            browser_upload=use_browser_upload,
+            browser=browser,
+            progress=progress,
+        ),
+        heavy=True, message="Preparing export & launching upload",
     )
 
 
@@ -685,7 +872,11 @@ def download_video(project_id: str) -> FileResponse:
 @app.get("/api/projects/{project_id}/file/thumb")
 def file_thumb(project_id: str) -> FileResponse:
     project = _project_or_404(project_id)
-    path = store.project_file(project_id, (project.get("render") or {}).get("thumbnail") or "render/thumb.jpg")
+    render = project.get("render") or {}
+    custom = store.project_file(project_id, render.get("custom_thumbnail"))
+    if custom and custom.exists():
+        return _safe_file(custom)
+    path = store.project_file(project_id, render.get("thumbnail") or "render/thumb.jpg")
     return _safe_file(path, "image/jpeg")
 
 
@@ -716,7 +907,7 @@ def file_audio(project_id: str, name: str) -> FileResponse:
 @app.get("/api/projects/{project_id}/exports/{name}")
 def file_export(project_id: str, name: str) -> FileResponse:
     _project_or_404(project_id)
-    if not re.match(r"^[A-Za-z0-9_.-]+\.(mp4|json)$", name):
+    if not re.match(r"^[A-Za-z0-9_.-]+\.(mp4|json|jpg|jpeg|png|webp|txt)$", name):
         raise HTTPException(status_code=400, detail="Invalid export name")
     exports_dir = (store.project_dir(project_id) / "exports").resolve()
     path = (exports_dir / name).resolve()
@@ -724,7 +915,11 @@ def file_export(project_id: str, name: str) -> FileResponse:
         raise HTTPException(status_code=400, detail="Invalid export path")
     if name.endswith(".json"):
         return _safe_file(path, "application/json")
-    return _safe_file(path, "video/mp4")
+    if name.endswith(".txt"):
+        return _safe_file(path, "text/plain; charset=utf-8")
+    if name.endswith(".mp4"):
+        return _safe_file(path, "video/mp4")
+    return _safe_file(path)
 
 
 # --- Media library ----------------------------------------------------------------------

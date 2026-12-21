@@ -35,6 +35,7 @@ export async function waitForJob(jobId: string, onTick?: (job: any) => void, tim
     const job = data.job;
     onTick?.(job);
     if (job.status === "done") return job;
+    if (job.status === "cancelled") throw new Error("Job stopped by user");
     if (job.status === "failed") throw new Error(job.error || "Background job failed");
     if (Date.now() - started > timeoutMs) throw new Error("Timed out waiting for the background job");
     await new Promise((resolve) => window.setTimeout(resolve, 900));

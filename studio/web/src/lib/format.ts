@@ -18,6 +18,7 @@ export const STATUS_META: Record<string, { label: string; tone: Tone }> = {
   ready: { label: "Ready", tone: "green" },
   qa_failed: { label: "Needs attention", tone: "red" },
   failed: { label: "Failed", tone: "red" },
+  stopped: { label: "Stopped", tone: "muted" },
 };
 
 export const ACTIVE_STATUSES = new Set([
@@ -74,8 +75,9 @@ export const TRANSITIONS = [
 ] as const;
 
 export const PLATFORM_LABEL: Record<string, string> = {
-  instagram: "Instagram Reels",
-  youtube: "YouTube Shorts",
+  instagram: "Instagram",
+  youtube: "YouTube",
+  rumble: "Rumble",
   tiktok: "TikTok",
 };
 

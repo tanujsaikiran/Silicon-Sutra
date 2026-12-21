@@ -33,9 +33,9 @@ import { Button, Card, CardHead, CopyButton, EmptyState, ErrorBlock, Pill, QaPil
 type Ctx = { project: any; projectId: string; refresh: () => Promise<void> };
 
 const PLATFORMS = [
-  { id: "instagram", label: "Instagram Reels", note: "9:16 · 1080×1920 · H.264/AAC", icon: Globe2 },
-  { id: "youtube", label: "YouTube Shorts", note: "9:16 · #Shorts caption · optional upload", icon: Youtube },
-  { id: "tiktok", label: "TikTok", note: "9:16 · caption + hashtags ready", icon: Sparkles },
+  { id: "instagram", label: "1. Instagram", note: "Reels · 9:16 · caption + cover thumbnail", icon: Globe2 },
+  { id: "youtube", label: "2. YouTube", note: "Shorts / Video · title, description & thumbnail", icon: Youtube },
+  { id: "rumble", label: "3. Rumble", note: "Video · title, description, tags & thumbnail", icon: Sparkles },
 ];
 
 const PRIVACY = [
@@ -67,12 +67,23 @@ export default function Export({ project, projectId, refresh }: Ctx) {
   const scenes: any[] = project.scenes || [];
   const [tick, setTick] = useState<any>(null);
 
-  const [platform, setPlatform] = useState<string>(exported?.platform || "instagram");
+  const [selectedPlatforms, setSelectedPlatforms] = useState<string[]>(
+    Array.isArray(exported?.platforms) && exported.platforms.length
+      ? exported.platforms
+      : exported?.platform && ["instagram", "youtube", "rumble"].includes(exported.platform)
+        ? [exported.platform]
+        : ["instagram", "youtube", "rumble"],
+  );
   const [title, setTitle] = useState<string>(exported?.title || script.title || project.topic || "");
   const [caption, setCaption] = useState<string>(exported?.description || script.description || script.hook || "");
   const [tagsText, setTagsText] = useState<string>((exported?.tags || script.tags || []).join(", "));
   const [privacy, setPrivacy] = useState<string>(exported?.privacy || "private");
-  const [upload, setUpload] = useState(false);
+  const [browserUpload, setBrowserUpload] = useState(true);
+  const [browser, setBrowser] = useState<"chrome" | "safari">("chrome");
+  const [uploadingThumb, setUploadingThumb] = useState(false);
+  const [thumbBust, setThumbBust] = useState<number>(0);
+  const [uploadApi, setUploadApi] = useState(false);
+  const thumbInputRef = useRef<HTMLInputElement | null>(null);
   const syncedRef = useRef<string>("");
 
   // Keep the form in sync whenever a new export lands (identified by created_at + id).
@@ -81,23 +92,67 @@ export default function Export({ project, projectId, refresh }: Ctx) {
     const stamp = `${exported.id}|${exported.created_at}`;
     if (syncedRef.current === stamp) return;
     syncedRef.current = stamp;
-    setPlatform(exported.platform || "instagram");
+    if (Array.isArray(exported.platforms) && exported.platforms.length) {
+      setSelectedPlatforms(exported.platforms);
+    } else if (exported.platform && ["instagram", "youtube", "rumble"].includes(exported.platform)) {
+      setSelectedPlatforms([exported.platform]);
+    }
     setTitle(exported.title || "");
     setCaption(exported.description || "");
     setTagsText((exported.tags || []).join(", "));
     setPrivacy(exported.privacy || "private");
   }, [exported]);
 
+  const togglePlatform = (id: string) => {
+    setSelectedPlatforms((current) => {
+      if (current.includes(id)) {
+        return current.length > 1 ? current.filter((item) => item !== id) : current;
+      }
+      return [...current, id];
+    });
+  };
+
+  const selectAllPlatforms = () => setSelectedPlatforms(["instagram", "youtube", "rumble"]);
+
+  const uploadCustomThumbnail = async (file?: File | null) => {
+    if (!file) return;
+    setUploadingThumb(true);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const response = await fetch(`/api/projects/${projectId}/export/thumbnail`, {
+        method: "POST",
+        body: formData,
+      });
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({ detail: "Thumbnail upload failed" }));
+        throw new Error(err.detail || "Thumbnail upload failed");
+      }
+      setThumbBust(Date.now());
+      await refresh();
+      toast("Custom thumbnail updated", "success");
+    } catch (err: any) {
+      toast(err?.message || "Could not upload thumbnail", "error");
+    } finally {
+      setUploadingThumb(false);
+      if (thumbInputRef.current) thumbInputRef.current.value = "";
+    }
+  };
+
   const tags = useMemo(() => splitTags(tagsText), [tagsText]);
   const hashtags = useMemo(() => makeHashtags(tags), [tags]);
   const qt = qa?.status || "pending";
-  const canExport = Boolean(render) && qt !== "fail";
+  const canExport = Boolean(render) && qt !== "fail" && selectedPlatforms.length > 0;
   const qaFailed = qt === "fail";
   const youtubeReady = Boolean(providers?.youtube?.configured);
+  const playwrightReady = Boolean(config?.browser_upload?.playwright);
+  const safariAutomationReady = Boolean(config?.browser_upload?.safari_automation);
   const exportBusy = busy === "export";
   const tickJob = tick?.status === "running" || tick?.status === "queued" ? tick : null;
 
-  const platformLabel = PLATFORM_LABEL[platform] || platform;
+  const platform = selectedPlatforms[0] || "instagram";
+  const platformLabel = selectedPlatforms.map((id) => PLATFORM_LABEL[id] || id).join(", ");
+  const currentThumbUrl = render ? `${render.thumbnail_url}${thumbBust ? `&cb=${thumbBust}` : ""}` : "";
   const previewTitle = title.trim() || script.title || project.topic || "Untitled";
   const previewCaption = caption.trim();
   const autosaveText = `${previewCaption}${hashtags.length ? "\n\n" + hashtags.join(" ") : ""}`;
@@ -109,19 +164,24 @@ export default function Export({ project, projectId, refresh }: Ctx) {
         setTick(null);
         const started = await post(`/api/projects/${projectId}/export`, {
           platform,
+          platforms: selectedPlatforms,
           title: title.trim(),
           caption: caption.trim(),
           tags,
           privacy,
-          upload: upload && platform === "youtube",
+          browser_upload: browserUpload,
+          browser,
+          upload: !browserUpload && uploadApi && selectedPlatforms.includes("youtube"),
         });
-        const job = await waitForJob(started.job.id, (update) => setTick(update), 5 * 60 * 1000);
+        await waitForJob(started.job.id, (update) => setTick(update), 30 * 60 * 1000);
         await refresh();
-        if (upload && platform === "youtube" && job.result && !job.result.youtube_uploaded) {
-          toast("Export prepared, but YouTube upload did not complete", "info");
+        if (browserUpload) {
+          toast(`Upload attempt completed for ${selectedPlatforms.length} selected site${selectedPlatforms.length === 1 ? "" : "s"}. Check each platform's result below.`, "success");
         }
       },
-      upload && platform === "youtube" ? "Export prepared and uploading to YouTube" : "Export package prepared",
+      browserUpload
+        ? `Preparing video + thumbnail and opening ${selectedPlatforms.length} site(s) in ${browser === "safari" ? "Safari" : "Chrome"}`
+        : "Export package prepared",
     );
 
   if (!render) {
@@ -231,20 +291,22 @@ export default function Export({ project, projectId, refresh }: Ctx) {
             />
 
             <div className="form-block">
-              <label className="field-label">Platform</label>
+              <div className="field-label-row">
+                <label className="field-label">Upload destinations (select 1, 2, or all 3)</label>
+                <Button variant="ghost" size="sm" onClick={selectAllPlatforms} disabled={selectedPlatforms.length === 3}>
+                  Select all 3
+                </Button>
+              </div>
               <div className="export-platforms">
                 {PLATFORMS.map((item) => {
                   const Icon = item.icon;
-                  const active = platform === item.id;
+                  const active = selectedPlatforms.includes(item.id);
                   return (
                     <button
                       type="button"
                       key={item.id}
                       className={`export-platform ${active ? "active" : ""}`}
-                      onClick={() => {
-                        setPlatform(item.id);
-                        if (item.id !== "youtube") setUpload(false);
-                      }}
+                      onClick={() => togglePlatform(item.id)}
                     >
                       <span className="export-platform-icon"><Icon size={17} /></span>
                       <span className="export-platform-text">
@@ -255,6 +317,36 @@ export default function Export({ project, projectId, refresh }: Ctx) {
                     </button>
                   );
                 })}
+              </div>
+            </div>
+
+            <div className="form-block">
+              <label className="field-label">Thumbnail</label>
+              <div className="export-thumb-row">
+                <div className="export-thumb-preview">
+                  <img src={currentThumbUrl} alt="Upload thumbnail" />
+                </div>
+                <div className="export-thumb-controls">
+                  <p className="field-hint">
+                    Bundled automatically as <code>&lt;video&gt;_thumb.jpg</code> alongside your MP4 for YouTube, Rumble, and Instagram cover selection.
+                  </p>
+                  <input
+                    ref={thumbInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    style={{ display: "none" }}
+                    onChange={(event) => uploadCustomThumbnail(event.target.files?.[0])}
+                  />
+                  <Button
+                    variant="soft"
+                    size="sm"
+                    icon={<Upload size={14} />}
+                    loading={uploadingThumb}
+                    onClick={() => thumbInputRef.current?.click()}
+                  >
+                    Upload custom thumbnail
+                  </Button>
+                </div>
               </div>
             </div>
 
@@ -319,7 +411,7 @@ export default function Export({ project, projectId, refresh }: Ctx) {
                     <option value={option.value} key={option.value}>{option.label}</option>
                   ))}
                 </select>
-                <div className="field-hint">Used by the optional YouTube upload. Instagram and TikTok use it as guidance in the metadata file.</div>
+                <div className="field-hint">Used for YouTube submissions. Instagram and Rumble follow the signed-in account's publishing settings.</div>
               </div>
               <div className="form-block">
                 <label className="field-label">Written to metadata.json</label>
@@ -331,20 +423,64 @@ export default function Export({ project, projectId, refresh }: Ctx) {
               </div>
             </div>
 
-            {platform === "youtube" && (
-              <div className="export-upload-box">
+            <div className="export-upload-box">
+              <Switch
+                checked={browserUpload}
+                onChange={setBrowserUpload}
+                label="Upload via logged-in browser (no API keys needed)"
+                hint={
+                  browserUpload
+                    ? browser === "chrome" && playwrightReady
+                      ? "Playwright submits each selected upload in Chrome. If prompted, sign in to the Studio's Chrome profile while it is open. YouTube uses the selected privacy; Instagram and Rumble follow your account settings."
+                      : browser === "safari"
+                        ? safariAutomationReady
+                          ? "SafariDriver submits each selected upload in Safari. If prompted, sign in to the service in Safari and retry. Safari Remote Automation must be enabled."
+                          : "Safari upload automation is not ready. Install the project requirements and enable Safari > Develop > Allow Remote Automation; uploads will otherwise fail with setup instructions."
+                        : "Opens selected upload pages and prepares the upload pack. Install Playwright and use Chrome to submit uploads automatically."
+                    : "When off, prepares the local export package only."
+                }
+              />
+              {browserUpload && (
+                <div className="export-browser-row">
+                  <span className="muted-label">Browser:</span>
+                  <button type="button" className={`chip ${browser === "chrome" ? "chip-active" : ""}`} onClick={() => setBrowser("chrome")}>
+                    Google Chrome
+                  </button>
+                  <button type="button" className={`chip ${browser === "safari" ? "chip-active" : ""}`} onClick={() => setBrowser("safari")}>
+                    Safari
+                  </button>
+                </div>
+              )}
+              {!browserUpload && selectedPlatforms.includes("youtube") && (
                 <Switch
-                  checked={upload && youtubeReady}
+                  checked={uploadApi && youtubeReady}
                   disabled={!youtubeReady}
-                  onChange={setUpload}
-                  label="Upload to YouTube Shorts after export"
+                  onChange={setUploadApi}
+                  label="Or upload to YouTube via OAuth API"
                   hint={
                     youtubeReady
-                      ? `OAuth client detected. Uploads as a Short with privacy “${privacy}”.`
-                      : "YouTube upload is optional and needs a server-side OAuth client (YOUTUBE_CLIENT_SECRET_FILE / youtube_upload.py). The export still prepares the MP4 + metadata locally."
+                      ? `OAuth client detected. Uploads with privacy “${privacy}”.`
+                      : "Requires client_secret.json in project root."
                   }
                 />
-                {!youtubeReady && <Pill tone="muted"><Lock size={11} /> Upload unavailable</Pill>}
+              )}
+            </div>
+
+            {Array.isArray(exported?.upload_results) && exported.upload_results.length > 0 && (
+              <div className="export-upload-results">
+                {exported.upload_results.map((item: any, index: number) => (
+                  <div className="export-upload-result-row" key={`${item.platform}-${index}`}>
+                    <Pill tone={item.status === "uploaded" || item.status === "ready_to_publish" ? "green" : item.status === "failed" ? "red" : "cyan"}>
+                      {item.label || item.platform}
+                    </Pill>
+                    <span>{item.message}</span>
+                    {item.url && (
+                      <a href={item.url} target="_blank" rel="noreferrer noopener" className="btn btn-ghost btn-sm">
+                        <ExternalLink size={12} /> Open
+                      </a>
+                    )}
+                  </div>
+                ))}
               </div>
             )}
 
@@ -361,16 +497,22 @@ export default function Export({ project, projectId, refresh }: Ctx) {
             <div className="form-actions">
               <Button
                 variant="primary"
-                icon={<Send size={16} />}
+                icon={browserUpload ? <Upload size={16} /> : <Send size={16} />}
                 loading={exportBusy}
                 disabled={!canExport || exportBusy}
                 onClick={prepare}
               >
-                {exportBusy ? "Preparing export…" : exported ? "Re-prepare export" : "Prepare export package"}
+                {exportBusy
+                  ? "Uploading…"
+                  : browserUpload
+                    ? `Upload to ${selectedPlatforms.length} selected site${selectedPlatforms.length === 1 ? "" : "s"}`
+                    : exported
+                      ? "Re-prepare export"
+                      : "Prepare export package"}
               </Button>
               {exported && (
                 <span className="form-note">
-                  Last prepared {timeAgo(exported.created_at)} · changing platform or copy and re-exporting creates a fresh package.
+                  Last prepared {timeAgo(exported.created_at)} · video, thumbnail &amp; description bundled in exports/.
                 </span>
               )}
             </div>
@@ -458,7 +600,7 @@ export default function Export({ project, projectId, refresh }: Ctx) {
                     <CheckCircle2 size={15} />
                     <span>Uploaded to YouTube{exported.youtube_video_id ? ` · video ID ${exported.youtube_video_id}` : ""}</span>
                   </div>
-                ) : exported.platform === "youtube" ? (
+                ) : exported.platform === "youtube" && !(exported.upload_results || []).some((item: any) => item.platform === "youtube") ? (
                   <div className="export-yt-status">
                     <Info size={15} />
                     <span>MP4 and metadata are ready for manual upload to YouTube Shorts — the optional upload was not requested for this export.</span>

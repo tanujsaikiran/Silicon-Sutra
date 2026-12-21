@@ -68,12 +68,18 @@ def create_project(
     target_duration: int = 55,
     sources: list[str] | None = None,
     instructions: str = "",
+    request_mode: str = "topic",
+    search_request: str = "",
+    video_pack: str = "single",
+    batch_root_id: str | None = None,
 ) -> dict[str, Any]:
     topic = (topic or "").strip()
     if not topic:
-        raise ValueError("A topic is required")
+        raise ValueError("A topic or search request is required")
     if fmt not in {"reel", "short", "long"}:
         fmt = "reel"
+    mode = "search" if str(request_mode).strip().lower() == "search" else "topic"
+    raw_search = (search_request or (topic if mode == "search" else "")).strip()
     project_id = new_project_id()
     folder = project_dir(project_id)
     folder.mkdir(parents=True, exist_ok=True)
@@ -82,7 +88,13 @@ def create_project(
     project: dict[str, Any] = {
         "id": project_id,
         "topic": topic,
+        "request_mode": mode,
+        "search_request": raw_search,
+        "search_resolved": False if mode == "search" else True,
         "format": fmt,
+        "video_pack": video_pack,
+        "batch_root_id": batch_root_id,
+        "batch_projects": [],
         "tone": tone or "authoritative",
         "target_duration": max(20, min(90 if fmt != "long" else 600, int(target_duration or 55))),
         "instructions": instructions.strip(),

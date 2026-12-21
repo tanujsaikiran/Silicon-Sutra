@@ -13,7 +13,7 @@ import feedparser
 import requests
 
 import config
-from studio import gemini, store
+from studio import gemini, stickers, store
 from studio.util import now_iso, tokenize, unique, word_count
 
 VISUAL_TYPES = {
@@ -111,12 +111,61 @@ SCENE_SCHEMA: dict[str, Any] = {
             },
         },
         "location": {"type": "STRING"},
+        "visual_metadata": {
+            "type": "OBJECT",
+            "properties": {
+                "scene_id": {"type": "STRING"},
+                "narration": {"type": "STRING"},
+                "narration_start": {"type": "NUMBER"},
+                "narration_end": {"type": "NUMBER"},
+                "topic_keywords": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "primary_concept": {"type": "STRING"},
+                "sticker_category": {
+                    "type": "STRING",
+                    "enum": [*stickers.CATEGORIES],
+                },
+                "sticker_id": {
+                    "type": "STRING",
+                    "enum": ["none", *stickers.STICKERS],
+                },
+                "animation_type": {
+                    "type": "STRING",
+                    "enum": list(stickers.ANIMATION_TYPES),
+                },
+                "animation_duration": {"type": "NUMBER"},
+                "entrance_time": {"type": "NUMBER"},
+                "exit_time": {"type": "NUMBER"},
+                "screen_position": {
+                    "type": "STRING",
+                    "enum": list(stickers.SCREEN_POSITIONS),
+                },
+                "visual_priority": {
+                    "type": "STRING",
+                    "enum": list(stickers.VISUAL_PRIORITIES),
+                },
+                "optional_label": {"type": "STRING"},
+                "explanatory_purpose": {"type": "STRING"},
+                "scale": {"type": "NUMBER"},
+                "sequence_id": {
+                    "type": "STRING",
+                    "enum": list(stickers.SEQUENCE_TYPES),
+                },
+                "enabled": {"type": "BOOLEAN"},
+            },
+            "required": [
+                "scene_id", "narration", "narration_start", "narration_end",
+                "topic_keywords", "primary_concept", "sticker_category", "sticker_id",
+                "animation_type", "animation_duration", "entrance_time", "exit_time",
+                "screen_position", "visual_priority", "optional_label",
+                "explanatory_purpose", "scale", "sequence_id", "enabled",
+            ],
+        },
     },
     "required": [
         "scene_id", "narration", "visual_description", "primary_search_query",
         "alternative_search_queries", "visual_type", "keywords", "camera_motion",
         "transition", "caption", "emphasis_words", "factual_visual_requirements",
-        "source_refs",
+        "source_refs", "visual_metadata",
     ],
 }
 
@@ -180,6 +229,15 @@ AUDIT_SCHEMA: dict[str, Any] = {
         "notes": {"type": "ARRAY", "items": {"type": "STRING"}},
     },
     "required": ["overall", "unsupported_claims", "risky_visuals", "notes"],
+}
+
+EDITORIAL_REVIEW_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "status": {"type": "STRING", "enum": ["pass", "revise"]},
+        "issues": {"type": "ARRAY", "items": {"type": "STRING"}},
+    },
+    "required": ["status", "issues"],
 }
 
 FORMAT_RULES = {
@@ -377,6 +435,225 @@ def _sources_block(sources: list[dict[str, Any]]) -> str:
     return "\n\n".join(blocks)
 
 
+TRENDING_DISCOVERY_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "best_topic": {"type": "STRING"},
+        "reasoning": {"type": "STRING"},
+        "candidates": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "topic": {"type": "STRING"},
+                    "summary": {"type": "STRING"},
+                    "why_trending": {"type": "STRING"},
+                    "source_ref": {"type": "STRING"},
+                },
+                "required": ["topic", "summary", "why_trending", "source_ref"],
+            },
+        },
+    },
+    "required": ["best_topic", "reasoning", "candidates"],
+}
+
+_GENERIC_SEARCH_WORDS = {
+    "search", "find", "online", "trending", "trend", "topics", "topic", "today",
+    "latest", "news", "generate", "create", "make", "video", "videos", "reel",
+    "reels", "short", "shorts", "about", "best", "top", "hot", "viral", "what",
+    "is", "the", "a", "an", "for", "and", "or", "in", "on", "of", "to", "me",
+    "give", "current", "now", "new", "please", "please", "tech", "technology",
+}
+
+
+def _google_news_top_tech(limit: int = 8) -> list[dict[str, Any]]:
+    url = "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=en-US&gl=US&ceid=US:en"
+    try:
+        response = requests.get(
+            url,
+            timeout=14,
+            headers={"User-Agent": "SiliconSutra/1.0 (+trending)"},
+        )
+        response.raise_for_status()
+        feed = feedparser.parse(response.content)
+    except Exception:
+        return []
+    items: list[dict[str, Any]] = []
+    for entry in feed.entries[:limit]:
+        title = _clean_html(entry.get("title", ""))
+        link = entry.get("link") or ""
+        if not title or not link:
+            continue
+        publisher = ""
+        source = entry.get("source")
+        if isinstance(source, dict):
+            publisher = _clean_html(source.get("title", ""))
+        items.append(
+            {
+                "title": title[:180],
+                "url": link,
+                "publisher": publisher or "Google News",
+                "content": _clean_html(entry.get("summary", ""))[:1200],
+                "published": str(entry.get("published", "")),
+            }
+        )
+    return items
+
+
+def _latest_feed_headlines(limit: int = 8) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    per_feed = max(2, (limit + len(config.FEEDS) - 1) // max(1, len(config.FEEDS)))
+    for source, feed_url in config.FEEDS.items():
+        try:
+            response = requests.get(
+                feed_url,
+                timeout=12,
+                headers={"User-Agent": "SiliconSutra/1.0 (+trending)"},
+            )
+            response.raise_for_status()
+            feed = feedparser.parse(response.content)
+        except Exception:
+            continue
+        for entry in feed.entries[:per_feed]:
+            title = _clean_html(entry.get("title", ""))
+            summary = _clean_html(entry.get("summary", ""))
+            link = entry.get("link") or ""
+            if not title or not link:
+                continue
+            items.append(
+                {
+                    "title": title[:180],
+                    "url": link,
+                    "publisher": source,
+                    "content": summary[:1200],
+                    "published": str(entry.get("published", "")),
+                }
+            )
+    return items[:limit]
+
+
+def _extract_search_focus(request_text: str) -> str:
+    words = [w for w in re.findall(r"[A-Za-z0-9.+-]+", request_text or "") if w.lower() not in _GENERIC_SEARCH_WORDS]
+    return " ".join(words).strip()
+
+
+def discover_trending_topics(request_text: str = "", limit: int = 6) -> dict[str, Any]:
+    """Search online news feeds for trending topics matching a free-form user request."""
+    query_text = (request_text or "").strip() or "trending technology news today"
+    focus = _extract_search_focus(query_text)
+    raw_sources: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+
+    def add(item: dict[str, Any]) -> None:
+        url = item.get("url") or ""
+        if not url or url in seen_urls:
+            return
+        seen_urls.add(url)
+        raw_sources.append(item)
+
+    if focus:
+        for item in _google_news(focus, limit=8):
+            add(item)
+        for item in _feed_matches(focus, limit=6):
+            add(item)
+    if len(raw_sources) < 6:
+        for item in _google_news_top_tech(limit=8):
+            add(item)
+    if len(raw_sources) < 8:
+        for item in _latest_feed_headlines(limit=8):
+            add(item)
+
+    sources = raw_sources[:12]
+    for index, item in enumerate(sources, 1):
+        item["id"] = f"T{index}"
+
+    if not sources:
+        fallback_topic = focus or query_text
+        return {
+            "request": query_text,
+            "focus": focus,
+            "best_topic": fallback_topic,
+            "reasoning": "No live headlines were reachable; using your request directly.",
+            "candidates": [],
+            "sources": [],
+            "discovered_at": now_iso(),
+        }
+
+    source_by_id = {s["id"]: s for s in sources}
+    if gemini.available():
+        try:
+            prompt = f"""You are the trending-topics editor for "{config.CHANNEL_NAME}", a technology news video channel.
+A user made this free-form request:
+"{query_text}"
+
+Below are live headlines pulled from Google News and trusted tech RSS feeds right now.
+Pick the SINGLE strongest, most timely, visually filmable, fact-rich video topic that satisfies the user's request.
+Also list up to {max(3, min(6, limit))} ranked candidate topics derived ONLY from these headlines.
+
+HEADLINES:
+{_sources_block(sources)}
+
+Rules:
+- Each topic must be a concise, concrete news angle (under 14 words), not a vague category.
+- Prefer breaking/trending developments with clear real-world impact and verifiable details.
+- Cite the matching source_ref (e.g. "T1") for each candidate.
+- Return valid JSON matching the schema."""
+            result = gemini.generate_json(prompt, TRENDING_DISCOVERY_SCHEMA, temperature=0.3)
+            candidates: list[dict[str, Any]] = []
+            for item in (result.get("candidates") or [])[:limit]:
+                ref = str(item.get("source_ref") or "").strip()
+                src = source_by_id.get(ref) or (sources[0] if sources else {})
+                candidates.append(
+                    {
+                        "topic": str(item.get("topic") or src.get("title") or "").strip()[:180],
+                        "summary": str(item.get("summary") or src.get("content") or "").strip()[:260],
+                        "why_trending": str(item.get("why_trending") or "").strip()[:180],
+                        "publisher": src.get("publisher") or "",
+                        "url": src.get("url") or "",
+                        "published": src.get("published") or "",
+                    }
+                )
+            best_topic = str(result.get("best_topic") or (candidates[0]["topic"] if candidates else sources[0]["title"])).strip()[:180]
+            return {
+                "request": query_text,
+                "focus": focus,
+                "best_topic": best_topic,
+                "reasoning": str(result.get("reasoning") or "Selected the highest-impact live headline matching your request.").strip(),
+                "candidates": candidates,
+                "sources": [
+                    {"id": s["id"], "title": s["title"], "url": s["url"], "publisher": s["publisher"], "published": s.get("published", "")}
+                    for s in sources
+                ],
+                "discovered_at": now_iso(),
+            }
+        except Exception:
+            pass
+
+    candidates = [
+        {
+            "topic": s["title"][:180],
+            "summary": (s.get("content") or "")[:240],
+            "why_trending": f"Live headline from {s.get('publisher') or 'tech news'}",
+            "publisher": s.get("publisher") or "",
+            "url": s.get("url") or "",
+            "published": s.get("published") or "",
+        }
+        for s in sources[:limit]
+    ]
+    return {
+        "request": query_text,
+        "focus": focus,
+        "best_topic": candidates[0]["topic"],
+        "reasoning": "Picked the top live headline matching your search.",
+        "candidates": candidates,
+        "sources": [
+            {"id": s["id"], "title": s["title"], "url": s["url"], "publisher": s["publisher"], "published": s.get("published", "")}
+            for s in sources
+        ],
+        "discovered_at": now_iso(),
+    }
+
+
 # --- Research -----------------------------------------------------------------
 
 
@@ -504,6 +781,8 @@ def _normalise_research(brief: dict[str, Any], sources: list[dict[str, Any]]) ->
 
 def _script_prompt(project: dict[str, Any], research: dict[str, Any], instructions: str = "") -> str:
     rules = FORMAT_RULES.get(project.get("format"), FORMAT_RULES["reel"])
+    batch_short = project.get("format") == "short" and bool(project.get("batch_root_id"))
+    word_target = "120 to 140" if batch_short else rules["words"]
     facts = "\n".join(
         f"- [{fact['source_ref']}/{fact['confidence']}] {fact['fact']}"
         for fact in research.get("key_facts") or []
@@ -522,7 +801,7 @@ scene-by-scene visual plan.
 TOPIC: {project['topic']}
 TONE: {project.get('tone', 'authoritative')}
 TARGET: {project.get('target_duration', 55)} seconds, {rules['scenes']} scenes,
-{rules['words']} spoken words, {rules['scene_words']} words per scene.
+{word_target} spoken words, {rules['scene_words']} words per scene.
 EXTRA INSTRUCTIONS: {instructions or project.get('instructions') or 'None'}
 
 FACTUAL BRIEF
@@ -549,9 +828,22 @@ WRITING RULES
 - Open with a concrete curiosity gap in the first 12-20 words. No greeting, no
   "in today's video", no generic hype.
 - One idea per scene. Short spoken sentences. Contractions. Natural rhythm.
+- Give the video one clear central question or takeaway, and make every scene
+  advance it in a logical order. Do not combine separate headlines just because
+  they concern the same industry, company, or technology.
+- For an A-versus-B topic, compare the same capability or evidence for both
+  subjects. If the supplied facts do not support a fair direct comparison, say
+  so plainly and focus on what the sources actually establish; do not imply that
+  unrelated news about either company answers the comparison.
+- Use plain spoken language. Explain or omit unfamiliar acronyms, model codes,
+  and technical terms. Make the subject of each sentence clear without relying
+  on a vague "it", "they", or "this".
 - Explain what changed, why it matters, who is affected, and what is still unclear.
 - Every factual claim must come from the FACTS above. Never invent a number,
   date, quote, product feature, or source. If a detail is unclear, say so.
+- Do not imply a causal connection between facts unless the brief explicitly
+  supports it. Avoid hooks that connect unrelated facts with words like "save",
+  "because", or "amidst".
 - Label rumours and leaks with "reportedly" or "rumoured".
 - Pay off the hook before the final scene. End with a specific takeaway or a
   natural question, not "follow for more".
@@ -585,6 +877,20 @@ VISUAL DIRECTION RULES
 - chart_data: only for chart scenes and only values explicitly in the facts;
   otherwise omit or return [].
 - location: only for map scenes and only a real place named in the sources.
+- visual_metadata: choose one catalogue sticker only when it clarifies the scene;
+  "none" is valid and should be used for scenes where a sticker would distract.
+  Use the scene's narration and concept, not generic topic popularity. Set the
+  nested scene_id and narration to match the parent scene, and set both narration
+  times to 0 (the renderer replaces them with validated scene timing).
+  Choose sticker_id only from this controlled list:
+  {", ".join(["none", *stickers.STICKERS])}
+  Choose sticker_category and animation_type from their schema enums. Use
+  animation_duration between 0.6 and 2.8 seconds, entrance_time near the
+  explanatory phrase, exit_time before narration ends, a safe screen_position,
+  low/medium/high visual_priority, scale 0.7–1.2, and a concise optional_label
+  only when it adds factual clarity. Choose sequence_id "none" unless a short
+  explanatory sequence improves comprehension; supported sequences are
+  {", ".join(stickers.SEQUENCE_TYPES)}. Never request generated code or artwork.
 - Vary the visual subjects across scenes. Do not repeat the same shot idea.
 - Return JSON only.
 
@@ -595,8 +901,74 @@ JSON shape:
 "visual_type":"stock_video","keywords":["..."],"camera_motion":"slow_push",
 "transition":"fade","caption":"...","emphasis_words":["..."],
 "factual_visual_requirements":"...","source_refs":["S1"],
-"chart_data":[],"location":null}}]}}
+"chart_data":[],"location":null,"visual_metadata":{{"scene_id":"s1",
+"narration":"...","narration_start":0,"narration_end":0,"topic_keywords":["..."],
+"primary_concept":"...","sticker_category":"ai_ml","sticker_id":"ai_chip",
+"animation_type":"glow_emphasis","animation_duration":1.2,"entrance_time":0,
+"exit_time":5,"screen_position":"upper_right","visual_priority":"medium",
+"optional_label":"","explanatory_purpose":"Show the chip doing inference.",
+"scale":1,"sequence_id":"none","enabled":true}}}}]}}
 """
+
+
+def _review_script_coherence(
+    project: dict[str, Any],
+    research: dict[str, Any],
+    scenes: list[dict[str, Any]],
+) -> list[str]:
+    facts = "\n".join(
+        f"- {fact.get('fact', '')}"
+        for fact in research.get("key_facts") or []
+        if isinstance(fact, dict) and fact.get("fact")
+    ) or "- No specific facts are established."
+    narration = "\n".join(
+        f"{scene['scene_id']}: {scene['narration']}" for scene in scenes
+    )
+    prompt = f"""You are a strict story editor reviewing a short technology-news video.
+Decide whether a viewer can follow the narration and understand one meaningful
+story from beginning to end. Do not fact-check claims; a separate audit handles that.
+
+REQUESTED TOPIC: {project.get('topic') or ''}
+RESEARCH SUMMARY: {research.get('summary') or ''}
+RESEARCH ANGLE: {research.get('angle') or ''}
+SUPPORTED FACTS:
+{facts}
+
+NARRATION:
+{narration}
+
+REVISE when any of these apply:
+- The scenes jump between loosely related headlines instead of developing one
+  clear question or takeaway.
+- A comparison does not compare the same subject or evidence for both sides,
+  or uses unrelated facts to imply a winner, explanation, or causal link.
+- A hook promises an answer that the later scenes do not provide.
+- A sentence is confusing, has an unclear subject or reference, or uses
+  unexplained jargon that would make it hard to understand when heard aloud.
+- The final scene does not resolve the opening or give a clear, supported takeaway.
+
+Accept concise, honest scripts that explicitly say when the supplied evidence
+cannot support a direct comparison. Do not demand extra facts or reject a script
+only because the available reporting has limitations. Return short, actionable
+issues identifying the scene and problem. Return status "pass" only when there
+are no material clarity, relevance, or story-flow issues. Return JSON only.
+"""
+    review = gemini.generate_json(
+        prompt,
+        EDITORIAL_REVIEW_SCHEMA,
+        temperature=0.1,
+        retries=3,
+        cache_scope="script-coherence",
+        project_id=project["id"],
+    )
+    issues = [
+        re.sub(r"\s+", " ", str(issue)).strip()
+        for issue in review.get("issues") or []
+        if str(issue).strip()
+    ]
+    if review.get("status") != "pass":
+        return issues or ["The narration needs a clearer, more coherent story."]
+    return issues
 
 
 def _expand_short_script(
@@ -698,7 +1070,8 @@ def generate_script(project: dict[str, Any], instructions: str = "", force: bool
     last_error = ""
     result: dict[str, Any] | None = None
     fmt = project.get("format", "reel")
-    target_words = "950-1100" if fmt == "long" else "145-165"
+    batch_short = fmt == "short" and bool(project.get("batch_root_id"))
+    target_words = "950-1100" if fmt == "long" else "120-140" if batch_short else "145-165"
     for attempt in range(3):
         try:
             result = gemini.generate_json(
@@ -710,6 +1083,13 @@ def generate_script(project: dict[str, Any], instructions: str = "", force: bool
                 project_id=project_id,
             )
             scenes = validate_script(result, research, project.get("format", "reel"))
+            if batch_short and sum(word_count(scene["narration"]) for scene in scenes) > 140:
+                raise ValueError("batch Shorts must stay at or below 140 spoken words to fit within 60 seconds")
+            review_issues = _review_script_coherence(project, research, scenes)
+            if review_issues:
+                raise ValueError(
+                    "editorial coherence review failed: " + "; ".join(review_issues)
+                )
             result["scenes"] = scenes
             break
         except (ValueError, gemini.GeminiError) as exc:
@@ -721,6 +1101,14 @@ def generate_script(project: dict[str, Any], instructions: str = "", force: bool
                         result or {}, research, fmt, project_id
                     )
                     scenes = validate_script(expanded_result, research, fmt)
+                    if batch_short and sum(word_count(scene["narration"]) for scene in scenes) > 140:
+                        raise ValueError("batch Shorts must stay at or below 140 spoken words to fit within 60 seconds")
+                    review_issues = _review_script_coherence(project, research, scenes)
+                    if review_issues:
+                        raise ValueError(
+                            "editorial coherence review failed after expansion: "
+                            + "; ".join(review_issues)
+                        )
                 except (ValueError, gemini.GeminiError) as expansion_error:
                     store.log(
                         project_id,
@@ -739,8 +1127,9 @@ def generate_script(project: dict[str, Any], instructions: str = "", force: bool
                 f"{prompt}\n\nCORRECTION: the previous response failed validation: "
                 f"{last_error}. Rewrite the complete script. For a reliable pass, "
                 f"target {target_words} spoken words (not including title, description, "
-                "or tags), distributed evenly across the requested scenes. Verify the "
-                "spoken-word count before returning and follow every field and visual "
+                "or tags), distributed evenly across the requested scenes. Address "
+                "every editorial review issue, keep one clear throughline, and verify "
+                "the spoken-word count before returning. Follow every field and visual "
                 "rule. Return JSON only."
             )
     if not result:
@@ -859,7 +1248,7 @@ def validate_scene(raw: dict[str, Any], research: dict[str, Any], index: int) ->
                 )
         chart_data = chart_data[:5]
     location = str(raw.get("location") or "").strip()[:80]
-    return {
+    validated = {
         "scene_id": f"s{index + 1}",
         "index": index,
         "narration": narration,
@@ -883,6 +1272,20 @@ def validate_scene(raw: dict[str, Any], research: dict[str, Any], index: int) ->
         "render": None,
         "qa": {"status": "pending", "issues": []},
     }
+    metadata = stickers.build_metadata(
+        raw.get("visual_metadata"),
+        scene_id=validated["scene_id"],
+        narration=narration,
+        context=validated,
+        topic=" ".join(
+            str(research.get(key) or "")
+            for key in ("summary", "angle", "audience")
+        ),
+    )
+    validated["visual_metadata"] = (
+        metadata.model_dump() if hasattr(metadata, "model_dump") else metadata.dict()
+    )
+    return validated
 
 
 def _apply_estimates(scenes: list[dict[str, Any]], words_per_second: float = 2.55) -> None:
@@ -891,6 +1294,16 @@ def _apply_estimates(scenes: list[dict[str, Any]], words_per_second: float = 2.5
         duration = max(1.8, word_count(scene["narration"]) / words_per_second + 0.35)
         scene["start_time"] = round(cursor, 3)
         scene["end_time"] = round(cursor + duration, 3)
+        metadata = scene.get("visual_metadata")
+        if isinstance(metadata, dict):
+            metadata["scene_id"] = str(scene.get("scene_id") or "")
+            metadata["narration"] = str(scene.get("narration") or "")
+            metadata["narration_start"] = scene["start_time"]
+            metadata["narration_end"] = scene["end_time"]
+            entrance = max(0.0, min(duration, float(metadata.get("entrance_time") or 0.0)))
+            exit_time = float(metadata.get("exit_time") or duration)
+            metadata["entrance_time"] = round(entrance, 3)
+            metadata["exit_time"] = round(max(entrance, min(duration, exit_time)), 3)
         cursor += duration
 
 
@@ -975,8 +1388,10 @@ FACTUAL BRIEF:
 {json.dumps(research, ensure_ascii=False)[:6000]}
 
 Keep the same story beat and factual constraints. Do not invent facts. Return one
-scene object in exactly the same JSON shape, with a fresh visual plan. For a named
-person, do not request a likeness. Return JSON only.
+scene object in exactly the same JSON shape, with a fresh visual plan and controlled
+visual_metadata. Select a relevant sticker only when it aids explanation; otherwise
+use sticker_id "none". Choose only IDs, categories, and animation behaviours allowed
+by the supplied schema. For a named person, do not request a likeness. Return JSON only.
 """
     raw = gemini.generate_json(
         prompt,
@@ -1010,7 +1425,7 @@ def update_scene_fields(project: dict[str, Any], scene_id: str, patch: dict[str,
         "narration", "visual_description", "primary_search_query",
         "alternative_search_queries", "visual_type", "keywords", "camera_motion",
         "transition", "caption", "emphasis_words", "factual_visual_requirements",
-        "source_refs", "chart_data", "location",
+        "source_refs", "chart_data", "location", "visual_metadata",
     }
     scenes = project.get("scenes") or []
     target = next((scene for scene in scenes if scene.get("scene_id") == scene_id), None)

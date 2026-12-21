@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageOps
 import audio_bed
 import config
 import voice as voice_module
-from studio import captions, graphics, store, visuals
+from studio import captions, graphics, stickers, store, visuals
 from studio.util import digest, probe, read_json, run, slug, word_count
 
 TRANSITION_SECONDS = {
@@ -299,6 +299,40 @@ def _render_scene_part(
         raise RenderError(f"{scene_id}: synthesized voice is empty ({voice_duration:.2f}s)")
     duration = round((voice_duration + 0.42) * fps) / fps
     frames = max(1, int(round(duration * fps)))
+    raw_metadata = scene.get("visual_metadata")
+    sticker_metadata = stickers.build_metadata(
+        raw_metadata if isinstance(raw_metadata, dict) else None,
+        scene_id=scene_id,
+        narration=narration,
+        context=scene,
+        topic=str(project.get("topic") or ""),
+        narration_start=float(scene.get("start_time") or 0.0),
+        narration_end=float(scene.get("end_time") or duration),
+    )
+    sticker_metadata.entrance_time = min(
+        max(0.0, sticker_metadata.entrance_time),
+        max(0.0, duration - 0.1),
+    )
+    sticker_metadata.exit_time = min(
+        duration,
+        max(sticker_metadata.entrance_time + 0.1, sticker_metadata.exit_time),
+    )
+    sticker_metadata.animation_duration = min(
+        sticker_metadata.animation_duration,
+        max(0.1, sticker_metadata.exit_time - sticker_metadata.entrance_time),
+    )
+    scene["visual_metadata"] = (
+        sticker_metadata.model_dump()
+        if hasattr(sticker_metadata, "model_dump")
+        else sticker_metadata.dict()
+    )
+    sticker_pattern, sticker_cache_key = _ensure_sticker_frames(
+        sticker_metadata,
+        width=width,
+        height=height,
+        fps=fps,
+        duration=duration,
+    )
 
     # --- 2. Visual --------------------------------------------------------
     visual = scene.get("visual") or {}
@@ -421,6 +455,11 @@ def _render_scene_part(
         filters.append(_visual_chain(0, "bg", width, height, frames, motion))
         audio_idx, overlay_idx, brand_idx = 1, 2, 3
 
+    sticker_input_idx: int | None = None
+    if sticker_pattern is not None:
+        sticker_input_idx = brand_idx + 1
+        inputs += ["-framerate", str(fps), "-i", str(sticker_pattern)]
+
     filters.append(
         f"[{audio_idx}:a]highpass=f=70,lowpass=f=14500,"
         f"equalizer=f=220:t=q:w=1:g=-1.0,equalizer=f=3400:t=q:w=1:g=1.8,"
@@ -431,8 +470,26 @@ def _render_scene_part(
     )
     filters.append(f"[bg][{overlay_idx}:v]overlay=0:0:shortest=1[graded]")
     filters.append(f"[graded][{brand_idx}:v]overlay=0:0:shortest=1[branded]")
+    caption_background = "branded"
+    if sticker_input_idx is not None:
+        sticker_size = max(96, int(min(width, height) * 0.28 * sticker_metadata.scale))
+        sticker_x, sticker_y = stickers.position_expressions(
+            sticker_metadata.screen_position,
+            landscape=not portrait,
+        )
+        sticker_start = max(0.0, min(duration, sticker_metadata.entrance_time))
+        sticker_end = max(sticker_start, min(duration, sticker_metadata.exit_time))
+        filters.append(
+            f"[{sticker_input_idx}:v]format=rgba,scale={sticker_size}:{sticker_size}:flags=lanczos[sticker]"
+        )
+        filters.append(
+            f"[branded][sticker]overlay=x='{sticker_x}':y='{sticker_y}':"
+            f"eof_action=pass:shortest=0:format=auto:"
+            f"enable='between(t,{sticker_start:.4f},{sticker_end:.4f})'[stickered]"
+        )
+        caption_background = "stickered"
     filters.append(
-        f"[branded]subtitles=filename='{_filter_path(ass_path)}':fontsdir='{_filter_path(config.STUDIO_FONTS)}',"
+        f"[{caption_background}]subtitles=filename='{_filter_path(ass_path)}':fontsdir='{_filter_path(config.STUDIO_FONTS)}',"
         f"format=yuv420p[v]"
     )
 
@@ -454,7 +511,7 @@ def _render_scene_part(
         # If libass/fonts fail, retry without the subtitles filter so a render still completes.
         store.log(project_id, "render", f"{scene_id}: ffmpeg failed, retrying without subtitle burn-in: {exc}", "warn")
         filters = [f for f in filters if "subtitles=" not in f]
-        filters.append("[branded]format=yuv420p[v]")
+        filters.append(f"[{caption_background}]format=yuv420p[v]")
         command[command.index("-filter_complex") + 1] = ";".join(filters)
         run(command, timeout=900)
         layout["overflow"] = True
@@ -476,6 +533,12 @@ def _render_scene_part(
         "attribution": asset.get("attribution"),
         "source_line": source_line,
         "visual_line": visual_line,
+        "sticker_id": sticker_metadata.sticker_id,
+        "sticker_category": sticker_metadata.sticker_category,
+        "sticker_sequence": sticker_metadata.sequence_id,
+        "sticker_position": sticker_metadata.screen_position,
+        "sticker_visible": bool(sticker_pattern),
+        "sticker_cache_key": sticker_cache_key,
         "width": width,
         "height": height,
         "rendered_at": time.time(),
@@ -502,6 +565,58 @@ def _encode_frame_sequence(frames: list[Path], folder: Path, output: Path, *, fp
     ]
     run(command, timeout=300)
     return output
+
+
+def _ensure_sticker_frames(
+    metadata: stickers.VisualMetadata,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    duration: float,
+) -> tuple[Path | None, str | None]:
+    if not metadata.enabled or metadata.sticker_id == "none":
+        return None, None
+    start = max(0.0, min(duration, metadata.entrance_time))
+    end = max(start, min(duration, metadata.exit_time))
+    if end <= start:
+        return None, None
+    size = max(96, int(min(width, height) * 0.28 * metadata.scale))
+    signature = stickers.frame_sequence_signature(
+        metadata, width=width, height=height, fps=fps, duration=duration
+    )
+    folder = config.MEDIA / "sticker-cache" / signature
+    folder.mkdir(parents=True, exist_ok=True)
+    frame_count = max(1, int(math.ceil(end * fps)) + 1)
+    frame_paths = [folder / f"f{index:04d}.png" for index in range(frame_count)]
+    if not all(path.is_file() for path in frame_paths):
+        blank = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        fade_start = max(start, end - metadata.animation_duration)
+        for index, frame_path in enumerate(frame_paths):
+            if frame_path.is_file():
+                continue
+            moment = index / fps
+            if not stickers.visible_at(metadata, moment, duration):
+                frame = blank
+            else:
+                elapsed = max(0.0, moment - start)
+                animation_type = metadata.animation_type
+                if animation_type == "fade_out":
+                    if moment < fade_start:
+                        animation_type = "none"
+                    else:
+                        elapsed = max(0.0, moment - fade_start)
+                frame = stickers.render_sticker_frame(
+                    metadata.sticker_id,
+                    animation_type,
+                    int(round(elapsed * 1000)),
+                    int(round(metadata.animation_duration * 1000)),
+                    size,
+                    metadata.optional_label,
+                    metadata.sequence_id,
+                )
+            frame.save(frame_path, format="PNG", compress_level=1)
+    return folder / "f%04d.png", signature
 
 
 def _ensure_brand_clips(project: dict[str, Any], parts_dir: Path, workdir: Path, width: int, height: int, fps: int, portrait: bool) -> dict[str, Any]:
@@ -927,6 +1042,21 @@ def render_project(
         "transitions": transitions,
         "tracks": {"video": video_track, "audio": audio_track},
     }
+    actual_scene_times = {
+        item["scene_id"]: item
+        for item in timeline_scenes
+        if item.get("scene_id")
+    }
+    for scene in scenes:
+        timing = actual_scene_times.get(scene.get("scene_id"))
+        if not timing:
+            continue
+        scene["start_time"] = timing["start"]
+        scene["end_time"] = timing["end"]
+        metadata = scene.get("visual_metadata")
+        if isinstance(metadata, dict):
+            metadata["narration_start"] = timing["start"]
+            metadata["narration_end"] = timing["end"]
     store.update_project(project_id, lambda item: item.update({"timeline": timeline, "scenes": scenes}))
 
     # 4. Audio bed + final assembly

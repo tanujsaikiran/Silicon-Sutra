@@ -1,6 +1,7 @@
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -36,6 +37,29 @@ class StoryboardApprovalTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 409)
 
 
+class RenderEditorialGateTests(unittest.TestCase):
+    def test_incoherent_existing_script_is_rejected_before_render_preparation(self):
+        project = {
+            "id": "test-project",
+            "research": {"summary": "A model comparison."},
+            "scenes": [
+                {"scene_id": "s1", "narration": "A price tier saves both from a safety incident."}
+            ],
+        }
+        with patch.object(jobs.store, "load_project", return_value=project), patch.object(
+            jobs.editorial,
+            "_review_script_coherence",
+            return_value=["s1: the price tier is unrelated to the safety incident."],
+        ), patch.object(jobs, "_ensure_visuals") as ensure_visuals, patch.object(
+            jobs.store, "log"
+        ) as log:
+            with self.assertRaisesRegex(ValueError, "editorial coherence review"):
+                jobs.render_job("test-project")
+
+        ensure_visuals.assert_not_called()
+        log.assert_called_once()
+
+
 class HeavyJobTests(unittest.TestCase):
     def test_idle_heavy_worker_starts_without_waiting_on_its_lock(self):
         completed = threading.Event()
@@ -57,6 +81,117 @@ class HeavyJobTests(unittest.TestCase):
         self.assertIsNotNone(finished)
         self.assertEqual(finished["status"], "done")
         self.assertEqual(finished["result"], {"ok": True})
+
+    def test_running_job_can_be_stopped(self):
+        started = threading.Event()
+
+        def wait_until_stopped(_progress):
+            started.set()
+            while True:
+                time.sleep(0.01)
+                jobs.check_cancelled()
+
+        with patch.object(jobs.store, "update_project"):
+            queued = jobs.submit_job("test-project", "test", wait_until_stopped)
+            self.assertTrue(started.wait(2))
+            self.assertEqual(jobs.request_stop({"test-project"}), [queued["id"]])
+            finished = jobs.wait_job(queued["id"], timeout=2)
+
+        self.assertIsNotNone(finished)
+        self.assertEqual(finished["status"], "cancelled")
+        self.assertEqual(finished["message"], "Stopped by user")
+
+
+class VideoPackTests(unittest.TestCase):
+    def test_batch_candidates_are_unique_and_can_be_filled_from_source_list(self):
+        discovery = {
+            "candidates": [
+                {"topic": "AI chip launch", "url": "https://news.example/chips"},
+                {"topic": "AI chip launch", "url": "https://news.example/chips-copy"},
+            ],
+            "sources": [
+                {"title": "AI chip launch", "url": "https://news.example/chips"},
+                {"title": "Robotics funding", "url": "https://news.example/robots"},
+                {"title": "Cloud data center expansion", "url": "https://news.example/cloud"},
+            ],
+        }
+
+        candidates = jobs._batch_candidates(discovery)
+
+        self.assertEqual(len(candidates), 3)
+        self.assertEqual(
+            [item["topic"] for item in candidates],
+            ["AI chip launch", "Robotics funding", "Cloud data center expansion"],
+        )
+
+    @patch.object(jobs, "check_cancelled")
+    @patch.object(jobs, "auto_pipeline_job")
+    @patch.object(jobs.editorial, "discover_trending_topics")
+    @patch.object(jobs.store, "set_stage")
+    @patch.object(jobs.store, "save_project")
+    @patch.object(jobs.store, "create_project")
+    @patch.object(jobs.store, "update_project")
+    @patch.object(jobs.store, "load_project")
+    def test_default_package_runs_three_shorts_then_long_roundup(
+        self, load, _update, create, _save, _stage, discover, run_video, _cancel
+    ):
+        root = {
+            "id": "p_root",
+            "topic": "latest AI news",
+            "search_request": "latest AI news",
+            "tone": "authoritative",
+            "target_duration": 360,
+            "instructions": "",
+            "sources_input": [],
+            "qa": {"status": "pass"},
+        }
+        stories = [
+            {"topic": f"AI story {index}", "url": f"https://news.example/{index}"}
+            for index in range(3)
+        ]
+        load.side_effect = [root, root, root]
+        create.side_effect = [
+            {"id": f"p_short{index}", "topic": story["topic"]}
+            for index, story in enumerate(stories, 1)
+        ]
+        discover.return_value = {"focus": "AI", "candidates": stories, "sources": []}
+
+        result = jobs.batch_pipeline_job("p_root")
+
+        self.assertEqual(result["shorts"], ["p_short1", "p_short2", "p_short3"])
+        self.assertEqual(result["long"], "p_root")
+        self.assertEqual(
+            [call.args[0] for call in run_video.call_args_list],
+            ["p_short1", "p_short2", "p_short3", "p_root"],
+        )
+        self.assertTrue(all(call.kwargs["fmt"] == "short" for call in create.call_args_list))
+        self.assertTrue(all(call.kwargs["target_duration"] == 50 for call in create.call_args_list))
+
+    @patch.object(server, "project_view", side_effect=lambda project: project)
+    @patch.object(server.store, "create_project", return_value={"id": "p_default", "format": "long"})
+    def test_default_pack_creates_long_form_container(self, create, _project_view):
+        result = server.create_project(
+            {"topic": "latest AI news", "request_mode": "search", "video_pack": "default"}
+        )
+
+        self.assertEqual(result["project"]["id"], "p_default")
+        self.assertEqual(create.call_args.kwargs["fmt"], "long")
+        self.assertEqual(create.call_args.kwargs["target_duration"], 360)
+        self.assertEqual(create.call_args.kwargs["video_pack"], "default")
+
+    @patch.object(server.store, "update_project")
+    @patch.object(server.jobs, "request_stop", return_value=["j_active"])
+    @patch.object(server, "_project_or_404")
+    def test_stop_from_batch_child_targets_the_batch_root(self, load_project, request_stop, _update):
+        load_project.side_effect = [
+            {"id": "p_short", "batch_root_id": "p_root"},
+            {"id": "p_root", "batch_projects": ["p_short", "p_root"]},
+        ]
+
+        result = server.post_stop_project("p_short")
+
+        self.assertEqual(result["batch_root_id"], "p_root")
+        request_stop.assert_called_once_with({"p_short", "p_root"})
 
 
 class VisualRelevanceTests(unittest.TestCase):

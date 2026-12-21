@@ -190,6 +190,7 @@ def fetch_pixabay_videos(query: str, portrait: bool) -> list[dict[str, Any]]:
             "description": str(hit.get("description") or "")[:400],
             "tags": tags,
             "preview_url": str(preview.get("url") or ""),
+            "poster_url": str(preview.get("thumbnail") or file_info.get("thumbnail") or ""),
             "download_url": str(file_info.get("url") or ""),
             "width": int(file_info.get("width") or 0),
             "height": int(file_info.get("height") or 0),

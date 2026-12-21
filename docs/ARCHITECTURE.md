@@ -4,70 +4,51 @@
 
 ### What exists today
 
-Silicon Sutra is a single-process Python CLI, not a web application.
+Silicon Sutra has a Python CLI and a project-based FastAPI/React production
+studio. Projects remain JSON-backed; the studio adds research, script review,
+storyboards, voice, timeline, rendering, QA, and export without replacing the
+CLI workflow.
 
 ```
-RSS feeds (news.py)
-      │
-      ▼
-scriptgen.py ── Gemini generateContent (JSON schema) ──► output/<date>/script.json
-      │
-      ▼
-main.py render
-      │
-      ├── voice.py ── Coqui XTTS v2 (personal voice clone) ── Whisper word timings
-      │
-      └── render.py
-            ├── Pixabay video search (keyword → tags → score → Gemini pick)
-            ├── Pexels video search (fallback)
-            ├── Pillow editorial template (fixed card + small viewport)
-            ├── FFmpeg per-scene encode (Pillow PNG overlay + footage + captions)
-            ├── audio_bed.py (synthesised pad + whooshes)
-            └── FFmpeg xfade assembly + loudnorm
-      │
-      ▼
-youtube_upload.py (optional OAuth upload)
+RSS / research ──► editorial planning (Gemini) ──► JSON project
+                                                   │
+Studio (React + TypeScript + Vite) ◄── FastAPI ────┤
+                                                   ▼
+             Pixabay / Pexels / local footage ─► scene visuals
+             XTTS narration + Whisper timings ─► timeline
+             Pillow graphics + sticker frames ─► FFmpeg scene parts
+                                                   │
+                                                   ▼
+                                      assembly → QA → export
 ```
 
-| Module | Responsibility | Notes |
-| --- | --- | --- |
-| `config.py` | Env + paths + render constants | Loads `.env` with `override=True` |
-| `news.py` | RSS fetch, dedupe, interleave | 5 feeds, 36-hour window, `seen.json` |
-| `scriptgen.py` | Gemini prompts + JSON schemas + retries | 3 Shorts + 1 long script per day |
-| `voice.py` | XTTS clone, reference cleanup, Whisper timings, cache | Voice identity is deliberately locked to `voices/Myyownvoice.mp3` |
-| `render.py` | Stock search, scoring, Pillow template, FFmpeg scene/final render | 2,097 lines, tightly coupled |
-| `audio_bed.py` | Procedural ambient pad + transition SFX | No external music licensing |
-| `youtube_upload.py` | OAuth upload + upload log | Private by default |
-| `main.py` | CLI orchestration | `script`, `render`, `upload`, `voice`, `all` |
-
-There is **no frontend**, no HTTP API, no project database, no storyboard approval step, no quality gate, and no per-scene regeneration.
+| Module | Responsibility |
+| --- | --- |
+| `studio/editorial.py` | Research-informed scripts and structured scene planning; validates scene visual metadata |
+| `studio/visuals.py` | Pixabay/Pexels/local asset search, caching, selection, and attribution |
+| `studio/stickers.py` | Controlled original illustration catalogue, Pydantic metadata, animation frames, sequences, and responsive placement |
+| `studio/graphics.py` | Pillow-based editorial artwork, charts, maps, and explanatory diagrams |
+| `studio/render_engine.py` | Per-scene FFmpeg composition, subtitles, animated overlays, and final assembly |
+| `studio/qa.py` | Technical and creative quality checks, including sticker timing, visibility, relevance, and safe placement |
+| `studio/server.py` | FastAPI project, job, media, sticker, voice, render, QA, and export endpoints |
+| `studio/web/` | React production studio, including storyboard sticker controls and previews |
+| `studio/store.py` | JSON project persistence, media paths, and project logs |
+| `studio/voice.py` | XTTS voice generation and Whisper word timings |
+| `main.py` | Preserved CLI orchestration for script, render, upload, voice, and all |
 
 ### Integrations
 
-- **Gemini**: `generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent`, JSON response schema, key in `x-goog-api-key`. Used for script generation and one strict clip pick per scene.
-- **Pixabay**: video search only (`/api/videos/`), cached 24h, downloads to `cache/`.
-- **Pexels**: video search only, optional key.
-- **Local footage**: `footage/` directory, filename keyword match.
-- **Voice**: Coqui XTTS v2 with a cleaned 24 kHz reference; faster-whisper `base.en` for word timestamps; 24h+ voice cache keyed by text/mode/speed/reference mtime.
-- **FFmpeg**: per-scene filter graph, xfade assembly, sidechain music ducking, loudnorm, thumbnail extraction.
+- **Gemini**: server-side research, script generation, and structured scene planning. Scene metadata uses validated catalogue IDs and animation enums; generated code is never accepted.
+- **Pixabay / Pexels / local footage**: visual search and reusable media cache with attribution.
+- **Voice**: Coqui XTTS v2 and Faster Whisper; existing voice identity and workflow remain unchanged.
+- **Graphics and stickers**: original Pillow artwork, transparent cached frame sequences, and no required image-generation API.
+- **FFmpeg**: scene composition, sticker overlays, subtitles, transitions, final assembly, and media probing.
 
-### Root causes of poor visual selection and video quality
-
-1. **Keyword-first visuals.** `scriptgen` emits a 2–3 word `keyword` such as `"radar screen display"`. Search and scoring use only that keyword plus a few derived two-word variants. The narration's actual subject, entities, and context are not used to construct queries.
-2. **No entity model.** The script never records whether a scene is about a company, product, person, place, or event, so the search layer cannot distinguish "FAA radar room" from "airport stock" or avoid a fabricated likeness of a named person.
-3. **No visual-type planning.** Every scene is treated as stock video. Charts, maps, product photos, diagrams, and illustrations are not planned, so abstract/statistical scenes fall back to unrelated B-roll or a text card.
-4. **Search only videos.** Pixabay and Pexels **image** endpoints are never called. Real photographs, product shots, and portrait images are unavailable, which is a major quality loss for tech news.
-5. **Tiny footage viewport.** Portrait scenes use a 948×560 (or 680×720) window inside a fixed editorial card. Most of the 1080×1920 frame is empty template, so the video reads as a slideshow of cards rather than full-bleed cinematic coverage.
-6. **Fixed template, alternating themes.** Every scene uses the same card, grid, barcode, figure number, and headline position. Dark/light alternation breaks visual continuity. The reference reels are consistently dark, full-bleed, and motion-led.
-7. **No camera motion.** Footage is scaled/cropped once. There is no Ken Burns push/pull, pan, tilt, or parallax. Static images are not used at all.
-8. **Captions are pre-rendered PNGs.** Word-synced captions are generated as a PNG concat manifest, which is expensive, hard to style, and cannot reflow safely. There is no line-overflow validation.
-9. **No motion graphics.** No animated statistics, maps, diagrams, split screens, or kinetic headlines. The only animation is the footage crop and a static card.
-10. **Strict rejection → text cards.** When Gemini rejects all candidates, the renderer shows a "visual brief" card. This is honest but visually flat, and it happens often because the candidate pool is weak.
-11. **No quality gate.** Nothing checks for missing/duplicate/irrelevant visuals, black frames, silence, A/V drift, subtitle overflow, or duration errors. Broken renders are discovered manually.
-12. **No storyboard review.** The user cannot see or replace visuals before an expensive render. The only control is editing JSON.
-13. **Weak audio polish.** Music is a fixed four-chord pad; ducking is present but coarse. There is no per-scene loudness consistency, noise reduction stage, or sentence-level pause control.
-14. **No provenance UI.** Attribution is stored as a source badge for the news story, but stock asset author/license/page URL is not tracked or shown.
-15. **Monolithic render module.** Search, scoring, layout, graphics, audio, and encoding are coupled in `render.py`, making iteration and testing risky.
+Projects can be rendered in portrait (1080×1920) or landscape (1920×1080)
+formats. The sticker renderer adapts size and safe-area placement to the
+selected format. The existing video brand treatment remains in place; sticker
+artwork and its Studio controls use the restrained Silicon Sutra illustration
+palette.
 
 ## 2. Target architecture
 
@@ -141,6 +122,17 @@ There is **no frontend**, no HTTP API, no project database, no storyboard approv
     "narration": "...",
     "start_time": 0, "end_time": 7.2,
     "visual_description": "Wide shot of an air traffic control room with radar screens",
+    "visual_metadata": {
+      "scene_id": "s1", "narration": "...",
+      "narration_start": 0, "narration_end": 7.2,
+      "topic_keywords": ["AI", "air traffic"], "primary_concept": "AI-assisted control",
+      "sticker_category": "ai_ml", "sticker_id": "neural_network",
+      "animation_type": "connection", "animation_duration": 1.2,
+      "entrance_time": 0.3, "exit_time": 6.8,
+      "screen_position": "upper_right", "visual_priority": "medium",
+      "optional_label": "", "explanatory_purpose": "Show connected model nodes",
+      "scale": 1.0, "sequence_id": "none", "enabled": true
+    },
     "primary_search_query": "air traffic control radar room",
     "alternative_search_queries": ["flight radar screen", "airport control tower interior"],
     "visual_type": "stock_video",   // stock_video | photograph | chart | map | illustration | motion_graphic | split_screen
@@ -225,6 +217,9 @@ POST   /api/voices/preview
 GET    /api/settings
 PUT    /api/settings
 GET    /api/jobs/{job_id}
+GET    /api/stickers                  # controlled catalogue and preview URLs
+GET    /api/stickers/{sticker_id}/preview
+POST   /api/projects/{pid}/scenes/{sid}/sticker/regenerate
 ```
 
 Long operations return a job and update project stage/progress. The UI polls the project; one heavy worker serialises voice/render to protect CPU.
@@ -249,6 +244,12 @@ The prompt requires:
 
 A second Gemini pass audits each narration against the research and flags unsupported claims and risky visual requests. The storyboard shows the audit.
 
+Each scene also receives validated `visual_metadata`: narration timing,
+keywords, concept, controlled sticker/category IDs, animation and sequence
+enums, placement, scale, priority, optional label, and explanatory purpose.
+The model may select only known local assets and behaviours; invalid choices
+are normalized to a relevant catalogue fallback or no sticker.
+
 ## 6. Rendering contract
 
 - Default 1080×1920, 30 fps, H.264 high, yuv420p, faststart, AAC 192 kbps.
@@ -266,6 +267,8 @@ A second Gemini pass audits each narration against the research and flags unsupp
   edges; −14 LUFS integrated, −1 dBTP with a final limiter.
 - ASS subtitles with measured line widths; no overflow.
 - Optional split-screen, animated stat, location card, and tech-diagram layouts for planned visual types.
+- Optional scene stickers are rendered as cached transparent Pillow frame sequences and composited in the existing FFmpeg filter graph. Catalogue-backed animation behaviours and short explanatory sequences are used; no arbitrary generated code or paid image service is required.
+- Sticker scale and placement adapt to portrait and landscape output. Controls and previews are available from the storyboard, including enable/disable, replacement, category/search, animation, sequence, placement, scale, and regeneration.
 
 ## 7. Quality gate
 
@@ -283,23 +286,24 @@ under editorial control. Word timings are checked for unusually long pauses,
 with a wider allowance after sentence-ending punctuation. Each issue carries
 severity and `scene_id` where possible. Failed scenes can be
 regenerated and the final is reassembled without re-voicing the whole project.
+Sticker checks cover catalogue validity, relevance, rendered visibility,
+safe-area placement, caption overlap, animation timing, and excessive use.
+Scenes intentionally without stickers skip sticker-specific checks.
 
 ## 8. Dependencies added
 
 - Backend: `fastapi`, `uvicorn`, `python-multipart` (already installed in this environment).
 - Existing: `requests`, `Pillow`, `python-dotenv`, `feedparser`, Coqui TTS, faster-whisper, FFmpeg.
 - Frontend: React 18, React Router, Vite, TypeScript. No UI framework; a custom design system.
-- Optional: Remotion + Node/Chrome for premium motion graphics; disabled automatically when unavailable.
+- Sticker animation uses the existing Pillow and FFmpeg stack; no new renderer or paid provider is required.
 
-## 9. Delivery plan
+## 9. Delivery status
 
-1. **Foundation** — config, project store, job manager, logs, FastAPI skeleton, health/config.
-2. **Editorial intelligence** — research, structured script, validation, fact audit, scene regeneration.
-3. **Visual intelligence** — Pixabay/Pexels video+image, local, generated fallback, scoring, Gemini rerank, cache, attribution, alternatives.
-4. **Render engine v2** — ASS captions/headlines, full-bleed motion, graphics, intro/outro, audio mix, assembly.
-5. **QA engine** — automated checks + scene-level retry.
-6. **Studio UI** — 10 screens, responsive dark navy design, live progress.
-7. **Verification** — unit tests, API smoke test, real end-to-end render, frame inspection, QA report.
+The existing production studio and FFmpeg workflow were extended additively.
+The topic-aware sticker catalogue, validated scene metadata, local animation
+frames, FFmpeg overlays, storyboard controls/previews, and sticker QA checks
+are implemented. The backend suite and frontend production build pass; a real
+sticker scene was encoded and probed in both portrait and landscape formats.
 
 ## 10. Security
 

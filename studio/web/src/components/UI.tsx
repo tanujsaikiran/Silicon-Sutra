@@ -12,6 +12,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { ACTIVE_STATUSES, QA_TONE, STATUS_META, stageProgress } from "../lib/format";
+import { errorMessage, post } from "../lib/api";
 import { useStudio } from "../state/StudioContext";
 
 // --- Button -------------------------------------------------------------------------
@@ -221,20 +222,56 @@ export function Progress({ value, tone = "cyan" }: { value: number; tone?: strin
 
 export function StageBanner({ project, message }: { project: any; message?: string }) {
   const status = project?.status;
-  if (!ACTIVE_STATUSES.has(status)) return null;
+  const pendingJob = (project?.jobs || []).find((job: any) => job.status === "queued" || job.status === "running");
+  const active = ACTIVE_STATUSES.has(status) || Boolean(pendingJob);
+  const [stopRequested, setStopRequested] = useState(false);
+  const { toast } = useStudio();
+
+  useEffect(() => {
+    if (!active) setStopRequested(false);
+  }, [active]);
+
+  if (!active) return null;
   const meta = STATUS_META[status] || { label: status, tone: "blue" };
-  const pct = stageProgress(project);
+  const pct = ACTIVE_STATUSES.has(status) ? stageProgress(project) : Number(pendingJob?.progress || 0);
+  const title = ACTIVE_STATUSES.has(status)
+    ? message || meta.label
+    : pendingJob?.status === "queued"
+      ? "Queued for production"
+      : "Starting production";
+  const stop = async () => {
+    setStopRequested(true);
+    try {
+      await post(`/api/projects/${project.id}/stop`, {});
+      toast("Stop requested — the current operation will finish before the project stops", "info");
+    } catch (error) {
+      setStopRequested(false);
+      toast(errorMessage(error), "error");
+    }
+  };
+
   return (
     <div className="stage-banner">
       <div className="stage-banner-top">
         <div className="stage-banner-left">
           <Spinner size={18} />
           <div>
-            <div className="stage-banner-title">{message || meta.label}</div>
-            <div className="stage-banner-msg">{project?.stage_message || "Working…"}</div>
+            <div className="stage-banner-title">{title}</div>
+            <div className="stage-banner-msg">{project?.stage_message || pendingJob?.message || "Working…"}</div>
           </div>
         </div>
-        <div className="stage-banner-pct">{pct}%</div>
+        <div className="stage-banner-actions">
+          <div className="stage-banner-pct">{pct}%</div>
+          <Button
+            variant="danger"
+            size="sm"
+            loading={stopRequested}
+            disabled={stopRequested}
+            onClick={stop}
+          >
+            Stop project
+          </Button>
+        </div>
       </div>
       <Progress value={pct} tone="cyan" />
     </div>
