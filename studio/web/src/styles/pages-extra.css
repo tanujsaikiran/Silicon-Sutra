@@ -1509,6 +1509,11 @@
   margin-top: 2px;
 }
 
+.creative-qa-report {
+  padding: 18px 22px 4px;
+  border-bottom: 1px solid var(--line);
+}
+
 .qa-checks {
   display: flex;
   flex-direction: column;

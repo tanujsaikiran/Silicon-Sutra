@@ -62,6 +62,7 @@ export default function Render({ project, projectId, refresh }: Ctx) {
 
   const failedScenes: string[] = qa?.failed_scenes || [];
   const checks: any[] = qa?.checks || [];
+  const creativeReport = qa?.creative_report || null;
   const passedChecks = checks.filter((check) => check.status === "pass").length;
   const issueChecks = checks.filter((check) => check.status !== "pass" && check.status !== "skip");
   const visibleChecks = checkFilter === "issues" ? issueChecks : checks;
@@ -80,7 +81,7 @@ export default function Render({ project, projectId, refresh }: Ctx) {
       { label: "Canvas", value: `${canvasWidth}×${canvasHeight} · ${canvasFps} fps` },
       { label: "Format", value: formatLabel },
       { label: "Intro / outro", value: `${settings?.intro === false ? "Off" : "Branded intro"} · ${settings?.outro === false ? "off" : "outro"}` },
-      { label: "Transition", value: `${titleCase(settings?.transition || "fade")} · 0.28s overlap` },
+      { label: "Transitions", value: `Scene-aware · ${titleCase(settings?.transition || "fade")} fallback` },
       { label: "Captions", value: "Word-synced ASS · Inter" },
       { label: "Voice", value: `${(project.voice?.engine || "xtts").toUpperCase()} · ${project.voice?.mode || "clone"} · ${Number(project.voice?.speed || 1.06).toFixed(2)}×` },
       { label: "Music bed", value: settings?.music_bed === false ? "Disabled" : "Ducked under narration + SFX" },
@@ -344,6 +345,21 @@ export default function Render({ project, projectId, refresh }: Ctx) {
               />
             ) : (
               <>
+                {creativeReport && (
+                  <div className="creative-qa-report">
+                    <CardHead
+                      title="Creative quality report"
+                      sub="Visual relevance and variety, shot pacing, static intervals, subtitle sizing and estimated narration/music balance."
+                      icon={<Sparkles size={17} />}
+                      right={<Pill tone={creativeReport.status === "pass" ? "green" : creativeReport.status === "warn" ? "yellow" : "red"}>{creativeReport.score}/100</Pill>}
+                    />
+                    <div className="qa-checks">
+                      {(creativeReport.checks || []).map((check: any) => (
+                        <QaCheckRow check={check} key={check.id} />
+                      ))}
+                    </div>
+                  </div>
+                )}
                 <div className={`qa-hero qa-${qa.status}`}>
                   <div className="qa-hero-score">
                     <ScoreRing score={qa.score} size={92} label={`QA score ${qa.score}`} />

@@ -253,18 +253,29 @@ A second Gemini pass audits each narration against the research and flags unsupp
 
 - Default 1080×1920, 30 fps, H.264 high, yuv420p, faststart, AAC 192 kbps.
 - Full-bleed media with Ken Burns push/pull/pan/tilt; no fixed card window.
+- A restrained, temporally smoothed FFmpeg RGB normalization pass precedes the
+  consistent contrast/saturation grade to reduce exposure and white-balance
+  differences without aggressive correction.
 - One consistent dark navy/cyan/yellow brand system.
 - Animated headline in the upper safe area; 3–4-word caption chunks at the lower safe area, active word in yellow.
 - Source credit and asset attribution in small type; scene counter; thin progress bar.
-- Scene transitions limited to fade/slide at 0.25–0.3 s; no random effects.
+- Scene transitions use scene intent, vary repeated adjacent fades/slides, and
+  remain limited to short fade/slide overlaps or deliberate hard cuts.
 - Branded 2.5 s intro and 3 s outro.
-- Music bed ducked under narration; −14 LUFS integrated, −1 dBTP.
+- Music bed sidechain-ducked under narration; voice tails are eased at scene
+  edges; −14 LUFS integrated, −1 dBTP with a final limiter.
 - ASS subtitles with measured line widths; no overflow.
 - Optional split-screen, animated stat, location card, and tech-diagram layouts for planned visual types.
 
 ## 7. Quality gate
 
-Checks: missing visual, relevance below threshold, duplicate asset, aspect-ratio mismatch, A/V drift, subtitle overflow, black frames, missing/silent audio, loudness out of range, wrong duration, low-resolution asset, missing attribution. Each issue carries severity and `scene_id`. Failed scenes can be regenerated and the final is reassembled without re-voicing the whole project.
+Technical checks cover missing/irrelevant/duplicate visuals, source resolution
+and attribution, aspect ratio, A/V drift, subtitle overflow, black frames,
+missing/silent audio, loudness, frame rate and duration. A separate creative
+report checks low-scoring and repetitive visuals, long static intervals, scene
+pacing, caption font size and the estimated narration/music stem margin. Each
+issue carries severity and `scene_id` where possible. Failed scenes can be
+regenerated and the final is reassembled without re-voicing the whole project.
 
 ## 8. Dependencies added
 

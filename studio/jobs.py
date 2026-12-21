@@ -212,6 +212,7 @@ def build_timeline(project: dict[str, Any]) -> dict[str, Any]:
                 "duration": duration,
                 "voiced": voiced,
                 "label": scene.get("caption") or scene.get("narration", "")[:40],
+                "transition": scene.get("transition"),
             }
         )
     if settings.get("outro", config.STUDIO_OUTRO):
@@ -225,9 +226,9 @@ def build_timeline(project: dict[str, Any]) -> dict[str, Any]:
             "transition_seconds": transition_seconds, "tracks": {"video": [], "audio": []},
         }
 
-    total_duration = round(
-        sum(item["duration"] for item in sequence) - transition_seconds * max(0, len(sequence) - 1), 3
-    )
+    transitions = render_engine.transition_plan(sequence, transition)
+    total_transition_seconds = sum(float(item["duration"]) for item in transitions)
+    total_duration = round(sum(item["duration"] for item in sequence) - total_transition_seconds, 3)
     cursor = 0.0
     timeline_scenes: list[dict[str, Any]] = []
     video_track: list[dict[str, Any]] = []
@@ -236,7 +237,9 @@ def build_timeline(project: dict[str, Any]) -> dict[str, Any]:
     outro_meta = None
     scene_by_id = {scene.get("scene_id"): scene for scene in scenes}
     for position, item in enumerate(sequence):
-        start = max(0.0, cursor - transition_seconds) if position else 0.0
+        join = transitions[position - 1] if position else {"type": "none", "duration": 0.0}
+        join_duration = float(join["duration"])
+        start = max(0.0, cursor - join_duration) if position else 0.0
         end = start + item["duration"]
         entry = {
             "kind": item["kind"],
@@ -246,6 +249,7 @@ def build_timeline(project: dict[str, Any]) -> dict[str, Any]:
             "duration": round(item["duration"], 3),
             "label": item.get("label") or item["kind"].title(),
             "voiced": item.get("voiced", True),
+            "transition_in": join["type"],
         }
         if item["kind"] == "intro":
             intro_meta = entry
@@ -290,6 +294,7 @@ def build_timeline(project: dict[str, Any]) -> dict[str, Any]:
         "total_duration": total_duration,
         "transition": transition,
         "transition_seconds": transition_seconds,
+        "transitions": transitions,
         "tracks": {"video": video_track, "audio": audio_track},
         "estimated": not all(scene.get("voice") for scene in scenes),
     }

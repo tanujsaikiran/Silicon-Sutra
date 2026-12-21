@@ -8,6 +8,7 @@ Issues carry a scene id where possible so only failed scenes are regenerated.
 
 from __future__ import annotations
 
+import math
 import re
 import subprocess
 import time
@@ -78,6 +79,31 @@ def _black_segments(final: Path) -> tuple[list[dict[str, float]], str]:
     return segments, ""
 
 
+def _freeze_segments(final: Path) -> tuple[list[dict[str, float]], str]:
+    code, _, stderr = _run_capture(
+        [
+            "ffmpeg", "-hide_banner", "-nostats", "-i", str(final),
+            "-vf", "freezedetect=n=-50dB:d=2.5", "-an", "-f", "null", "-",
+        ],
+        timeout=300,
+    )
+    if code != 0:
+        return [], f"freezedetect failed: {stderr[-200:]}"
+    segments: list[dict[str, float]] = []
+    start_values = [
+        float(value) for value in re.findall(r"freeze_start:\s*([0-9.]+)", stderr)
+    ]
+    end_values = [
+        float(value) for value in re.findall(r"freeze_end:\s*([0-9.]+)", stderr)
+    ]
+    durations = [
+        float(value) for value in re.findall(r"freeze_duration:\s*([0-9.]+)", stderr)
+    ]
+    for start, end, duration in zip(start_values, end_values, durations):
+        segments.append({"start": start, "end": end, "duration": duration})
+    return segments, ""
+
+
 def _volume_stats(final: Path) -> dict[str, float]:
     _, _, stderr = _run_capture(
         [
@@ -133,6 +159,247 @@ def _scene_at(timeline_scenes: list[dict[str, Any]], moment: float) -> str | Non
         if float(item.get("start", 0.0)) <= moment < float(item.get("end", 0.0)):
             return item.get("scene_id")
     return None
+
+
+def _visual_tokens(asset: dict[str, Any]) -> set[str]:
+    text = " ".join(
+        [
+            str(asset.get("title") or ""),
+            str(asset.get("description") or ""),
+            " ".join(str(tag) for tag in asset.get("tags") or []),
+        ]
+    ).lower()
+    ignored = {
+        "video", "footage", "stock", "technology", "tech", "business",
+        "modern", "people", "person", "background", "close", "shot",
+    }
+    return {
+        token for token in re.findall(r"[a-z0-9]{3,}", text)
+        if token not in ignored
+    }
+
+
+def _creative_report(project: dict[str, Any], final_path: Path) -> dict[str, Any]:
+    scenes = project.get("scenes") or []
+    timeline_scenes = (project.get("timeline") or {}).get("scenes") or []
+    project_dir = store.project_dir(project["id"])
+    render = project.get("render") or {}
+    portrait = project.get("format") != "long"
+    checks: list[dict[str, Any]] = []
+    issues: list[dict[str, Any]] = []
+
+    def add(
+        check_id: str,
+        label: str,
+        status: str,
+        detail: str,
+        check_issues: list[dict[str, Any]] | None = None,
+    ) -> None:
+        found = check_issues or []
+        checks.append(
+            {
+                "id": check_id,
+                "label": label,
+                "status": status,
+                "detail": detail,
+                "issues": found,
+            }
+        )
+        issues.extend(found)
+
+    # Relevance uses the already-computed visual ranking and never invents a new
+    # score when provider metadata is absent.
+    weak_visuals: list[dict[str, Any]] = []
+    for scene in scenes:
+        selected = ((scene.get("visual") or {}).get("selected") or {})
+        score = (selected.get("score") or {}).get("total")
+        if score is not None:
+            try:
+                value = float(score)
+            except (TypeError, ValueError):
+                continue
+            if value < 60:
+                sid = str(scene.get("scene_id") or "?")
+                weak_visuals.append(
+                    _issue("creative_visuals", "creative_low_relevance", WARN, f"{sid}: visual relevance score is {value:.0f}/100.", sid)
+                )
+    add(
+        "visual_relevance",
+        "Visual relevance",
+        _status(weak_visuals),
+        f"{len(weak_visuals)} scene(s) have a visual score below 60/100" if weak_visuals else "Selected visual scores are on target",
+        weak_visuals,
+    )
+
+    repeated_visuals: list[dict[str, Any]] = []
+    prior: tuple[str, set[str]] | None = None
+    for scene in scenes:
+        selected = ((scene.get("visual") or {}).get("selected") or {})
+        asset_id = str(selected.get("asset_id") or "")
+        tokens = _visual_tokens(selected)
+        if prior and tokens and prior[1]:
+            union = len(tokens | prior[1])
+            similarity = len(tokens & prior[1]) / union if union else 0.0
+            if asset_id == prior[0] or similarity >= 0.7:
+                sid = str(scene.get("scene_id") or "?")
+                repeated_visuals.append(
+                    _issue(
+                        "creative_diversity",
+                        "creative_repetitive_visual",
+                        WARN,
+                        f"{sid}: visual is very similar to the previous scene (similarity {similarity:.0%}).",
+                        sid,
+                    )
+                )
+        prior = (asset_id, tokens)
+    add(
+        "visual_diversity",
+        "Visual diversity",
+        _status(repeated_visuals),
+        f"{len(repeated_visuals)} consecutive scene(s) may feel repetitive" if repeated_visuals else "No consecutive visual repetition detected",
+        repeated_visuals,
+    )
+
+    pacing_issues: list[dict[str, Any]] = []
+    durations: list[float] = []
+    for scene in scenes:
+        try:
+            duration = float((scene.get("render") or {}).get("duration") or 0.0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        if duration:
+            durations.append(duration)
+            if duration > 18:
+                sid = str(scene.get("scene_id") or "?")
+                pacing_issues.append(
+                    _issue("creative_pacing", "creative_long_scene", WARN, f"{sid}: scene runs {duration:.1f}s; consider a visual change before the narration ends.", sid)
+                )
+    avg_duration = sum(durations) / len(durations) if durations else 0.0
+    add(
+        "pacing",
+        "Scene pacing",
+        _status(pacing_issues) if durations else "skip",
+        f"Average scene duration {avg_duration:.1f}s" if durations else "No rendered scene durations available",
+        pacing_issues,
+    )
+
+    static_issues: list[dict[str, Any]] = []
+    if final_path.exists():
+        frozen, error = _freeze_segments(final_path)
+        if error:
+            add("static_scenes", "Long static scenes", "skip", error)
+        else:
+            for segment in frozen:
+                if segment["duration"] < 3.5:
+                    continue
+                sid = _scene_at(timeline_scenes, segment["start"])
+                static_issues.append(
+                    _issue(
+                        "creative_motion",
+                        "creative_static_scene",
+                        WARN,
+                        f"{segment['start']:.1f}s–{segment['end']:.1f}s is visually static for {segment['duration']:.1f}s.",
+                        sid,
+                    )
+                )
+            add(
+                "static_scenes",
+                "Long static scenes",
+                _status(static_issues),
+                f"{len(static_issues)} long static interval(s) detected" if static_issues else "No long static intervals detected",
+                static_issues,
+            )
+    else:
+        add("static_scenes", "Long static scenes", "skip", "No final video to analyse")
+
+    width = 1080 if portrait else 1920
+    min_caption_size = 44 if portrait else 32
+    caption_issues: list[dict[str, Any]] = []
+    measured_captions = 0
+    for scene in scenes:
+        part = scene.get("render") or {}
+        sizes = []
+        for value in part.get("caption_font_sizes") or []:
+            try:
+                sizes.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        if not sizes:
+            continue
+        measured_captions += 1
+        if min(sizes) < min_caption_size:
+            sid = str(scene.get("scene_id") or "?")
+            caption_issues.append(
+                _issue(
+                    "creative_captions",
+                    "creative_small_caption",
+                    WARN,
+                    f"{sid}: smallest caption is {min(sizes)}px on a {width}px canvas; target at least {min_caption_size}px.",
+                    sid,
+                )
+            )
+    add(
+        "caption_readability",
+        "Subtitle readability",
+        _status(caption_issues) if measured_captions else "skip",
+        f"{len(caption_issues)} scene(s) use captions below the readability target" if measured_captions else "No rendered caption measurements available",
+        caption_issues,
+    )
+
+    audio_mix = render.get("audio_mix") or {}
+    music_path = project_dir / "render" / "work" / "music.wav"
+    if audio_mix.get("music_enabled") is False or not music_path.exists():
+        add("narration_music_balance", "Narration / music balance", "skip", "No generated music bed is present")
+    else:
+        gain = audio_mix.get("music_gain", 0.11)
+        try:
+            gain = float(gain)
+        except (TypeError, ValueError):
+            gain = 0.11
+        voice_means: list[float] = []
+        for scene in scenes[:3]:
+            voice = scene.get("voice") or {}
+            voice_path = store.project_file(project["id"], voice.get("path")) if voice.get("path") else None
+            if voice_path is None or not voice_path.exists():
+                continue
+            value = _volume_stats(voice_path).get("mean")
+            if value is not None:
+                voice_means.append(value)
+        music_mean = _volume_stats(music_path).get("mean")
+        if not voice_means or music_mean is None or gain <= 0:
+            add("narration_music_balance", "Narration / music balance", "skip", "Could not measure narration and music stems")
+        else:
+            margin = sum(voice_means) / len(voice_means) - (music_mean + 20 * math.log10(gain))
+            balance_issues = []
+            if margin < 8:
+                balance_issues.append(
+                    _issue(
+                        "creative_audio",
+                        "creative_music_competition",
+                        WARN,
+                        f"Estimated narration-to-music margin is {margin:.1f} dB before sidechain ducking; target at least 8 dB.",
+                    )
+                )
+            add(
+                "narration_music_balance",
+                "Narration / music balance",
+                _status(balance_issues),
+                f"Estimated narration-to-bed margin {margin:.1f} dB before sidechain ducking",
+                balance_issues,
+            )
+
+    warning_count = sum(issue["severity"] == WARN for issue in issues)
+    fail_count = sum(issue["severity"] == FAIL for issue in issues)
+    score = max(0, min(100, 100 - fail_count * 12 - warning_count * 3))
+    return {
+        "status": "fail" if fail_count else ("warn" if warning_count else "pass"),
+        "score": score,
+        "fail_count": fail_count,
+        "warn_count": warning_count,
+        "checks": checks,
+        "issues": issues,
+        "generated_at": now_iso(),
+    }
 
 
 def evaluate(project: dict[str, Any]) -> dict[str, Any]:
@@ -600,6 +867,8 @@ def evaluate(project: dict[str, Any]) -> dict[str, Any]:
             )
             add("loudness", "Loudness", loudness_issues, loud_text)
 
+    creative_report = _creative_report(project, final_path)
+
     # --- Summary ----------------------------------------------------------
     fail_count = sum(1 for item in issues if item["severity"] == FAIL)
     warn_count = sum(1 for item in issues if item["severity"] == WARN)
@@ -628,6 +897,7 @@ def evaluate(project: dict[str, Any]) -> dict[str, Any]:
         "scenes": scene_results,
         "failed_scenes": [sid for sid, result in scene_results.items() if result["status"] == FAIL],
         "video": video_meta if render and final_path.exists() else {},
+        "creative_report": creative_report,
         "generated_at": now_iso(),
     }
 
