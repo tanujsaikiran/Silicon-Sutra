@@ -277,8 +277,9 @@ pacing, caption font size and rendered subtitle-region contrast, and measures
 the narration/music stems across all scenes. It also samples scene frames for
 large exposure or colour-cast jumps across cuts; these are review warnings,
 not automatic corrections, so intentional changes in scene lighting remain
-under editorial control. Each issue carries severity and `scene_id` where
-possible. Failed scenes can be
+under editorial control. Word timings are checked for unusually long pauses,
+with a wider allowance after sentence-ending punctuation. Each issue carries
+severity and `scene_id` where possible. Failed scenes can be
 regenerated and the final is reassembled without re-voicing the whole project.
 
 ## 8. Dependencies added

@@ -418,6 +418,33 @@ class CreativeQualityTests(unittest.TestCase):
         self.assertEqual(pacing["status"], "warn")
         self.assertEqual([issue["scene_id"] for issue in pacing["issues"]], ["s1"])
 
+    def test_creative_report_flags_long_mid_sentence_pauses_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = {
+                "id": "test-project",
+                "format": "reel",
+                "scenes": [
+                    {
+                        "scene_id": "s1",
+                        "voice": {
+                            "words": [
+                                {"word": "The", "start": 0.0, "end": 0.2},
+                                {"word": "system", "start": 2.4, "end": 2.8},
+                                {"word": "works.", "start": 4.0, "end": 4.4},
+                                {"word": "today", "start": 6.5, "end": 6.9},
+                            ]
+                        },
+                    }
+                ],
+            }
+            with patch.object(qa.store, "project_dir", return_value=Path(directory)):
+                report = qa._creative_report(project, Path(directory) / "missing.mp4")
+
+        rhythm = next(check for check in report["checks"] if check["id"] == "narration_rhythm")
+        self.assertEqual(rhythm["status"], "warn")
+        self.assertEqual(len(rhythm["issues"]), 1)
+        self.assertIn("between 'The' and 'system'", rhythm["issues"][0]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

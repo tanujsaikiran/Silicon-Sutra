@@ -377,6 +377,52 @@ def _creative_report(project: dict[str, Any], final_path: Path) -> dict[str, Any
         pacing_issues,
     )
 
+    pause_issues: list[dict[str, Any]] = []
+    measured_pause_scenes = 0
+    for scene in scenes:
+        words = (scene.get("voice") or {}).get("words") or []
+        timed_words: list[tuple[float, float, str]] = []
+        for word in words:
+            if not isinstance(word, dict):
+                continue
+            try:
+                start = float(word.get("start"))
+                end = float(word.get("end"))
+            except (TypeError, ValueError):
+                continue
+            if start < 0 or end <= start:
+                continue
+            timed_words.append((start, end, str(word.get("word") or "")))
+        timed_words.sort(key=lambda word: word[0])
+        if len(timed_words) < 2:
+            continue
+        measured_pause_scenes += 1
+        sid = str(scene.get("scene_id") or "?")
+        for prior, current in zip(timed_words, timed_words[1:]):
+            gap = current[0] - prior[1]
+            sentence_end = prior[2].rstrip(" \t\r\n\"')]}").endswith((".", "!", "?"))
+            threshold = 2.6 if sentence_end else 1.8
+            if gap > threshold:
+                pause_issues.append(
+                    _issue(
+                        "creative_audio",
+                        "creative_long_narration_pause",
+                        WARN,
+                        f"{sid}: {gap:.1f}s pause between '{prior[2]}' and '{current[2]}'; check narration rhythm.",
+                        sid,
+                    )
+                )
+    add(
+        "narration_rhythm",
+        "Narration pause rhythm",
+        _status(pause_issues) if measured_pause_scenes else "skip",
+        f"{len(pause_issues)} long narration pause(s) detected" if pause_issues else (
+            f"Checked word timing in {measured_pause_scenes} scene(s); no unusually long pauses detected"
+            if measured_pause_scenes else "No word timing data available to analyse"
+        ),
+        pause_issues,
+    )
+
     static_issues: list[dict[str, Any]] = []
     if final_path.exists():
         frozen, error = _freeze_segments(final_path)
