@@ -16,7 +16,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageStat
 
 from studio import store
 from studio.util import now_iso, probe
@@ -149,6 +149,17 @@ def _caption_region_stats(frame: Image.Image, caption_y_fraction: float) -> dict
     }
 
 
+def _color_region_stats(frame: Image.Image) -> dict[str, float]:
+    rgb = frame.convert("RGB")
+    width, height = rgb.size
+    region = rgb.crop(
+        (int(width * 0.25), int(height * 0.25), int(width * 0.75), int(height * 0.68))
+    ).resize((64, 64))
+    red, green, blue = ImageStat.Stat(region).mean
+    luma = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    return {"luma": luma, "red_blue_bias": red - blue}
+
+
 def _sample_caption_region(
     video: Path,
     moment: float,
@@ -171,6 +182,28 @@ def _sample_caption_region(
     try:
         with Image.open(BytesIO(result.stdout)) as frame:
             return _caption_region_stats(frame, caption_y_fraction), ""
+    except (OSError, ValueError) as exc:
+        return {}, f"Could not decode sampled frame: {exc}"
+
+
+def _sample_color_region(video: Path, moment: float) -> tuple[dict[str, float], str]:
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", f"{max(0.0, moment):.3f}",
+                "-i", str(video), "-frames:v", "1", "-vf", "scale=320:-1",
+                "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {}, str(exc)
+    if result.returncode != 0:
+        return {}, result.stderr.decode("utf-8", errors="replace")[-200:]
+    try:
+        with Image.open(BytesIO(result.stdout)) as frame:
+            return _color_region_stats(frame), ""
     except (OSError, ValueError) as exc:
         return {}, f"Could not decode sampled frame: {exc}"
 
@@ -372,6 +405,60 @@ def _creative_report(project: dict[str, Any], final_path: Path) -> dict[str, Any
             )
     else:
         add("static_scenes", "Long static scenes", "skip", "No final video to analyse")
+
+    color_samples: list[tuple[str, dict[str, float] | None]] = []
+    color_errors: list[str] = []
+    for scene in scenes:
+        part = scene.get("render") or {}
+        part_path = store.project_file(project["id"], part.get("part")) if part.get("part") else None
+        if part_path is None or not part_path.is_file():
+            continue
+        try:
+            duration = float(part.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        metrics, error = _sample_color_region(part_path, min(max(0.0, duration * 0.55), max(0.0, duration - 0.1)))
+        scene_id = str(scene.get("scene_id") or "?")
+        if error:
+            color_errors.append(f"{scene_id}: {error}")
+            color_samples.append((scene_id, None))
+        elif metrics:
+            color_samples.append((scene_id, metrics))
+
+    color_issues: list[dict[str, Any]] = []
+    for (prior_id, prior), (scene_id, current) in zip(color_samples, color_samples[1:]):
+        if prior is None or current is None:
+            continue
+        luma_delta = abs(current["luma"] - prior["luma"])
+        cast_delta = abs(current["red_blue_bias"] - prior["red_blue_bias"])
+        if luma_delta >= 38 or cast_delta >= 25:
+            color_issues.append(
+                _issue(
+                    "creative_color",
+                    "creative_color_jump",
+                    WARN,
+                    f"{prior_id} → {scene_id}: sampled exposure or colour cast changes sharply; review continuity across the cut.",
+                    scene_id,
+                )
+            )
+    color_issues.extend(
+        _issue(
+            "creative_color",
+            "creative_color_sample_failed",
+            WARN,
+            f"Color continuity could not be sampled: {detail}",
+        )
+        for detail in color_errors
+    )
+    add(
+        "color_continuity",
+        "Color continuity",
+        _status(color_issues) if any(metrics for _, metrics in color_samples) or color_errors else "skip",
+        f"{len(color_issues)} possible color discontinuity(ies) across {sum(metrics is not None for _, metrics in color_samples)} sampled scene(s)"
+        if color_issues
+        else (f"Sampled {sum(metrics is not None for _, metrics in color_samples)} scene(s); no large exposure or cast jumps detected" if color_samples else "No rendered scene frames available to sample"),
+        color_issues,
+    )
 
     width = 1080 if portrait else 1920
     min_caption_size = 44 if portrait else 32

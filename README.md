@@ -101,7 +101,8 @@ The Studio renderer also uses scene-aware fade/slide transitions, a restrained
 smoothed colour normalization pass, and smoother narration tails. Its separate
 creative QA report checks visual relevance and repetition, long static
 intervals, scenes exceeding a 12-second pacing target, caption sizing and
-rendered contrast, and narration/music balance across the scene stems. Relevant
+rendered contrast, scene-to-scene exposure and colour-cast jumps, and
+narration/music balance across the scene stems. Relevant
 scenes can also identify researched
 products, companies, people, or technologies with a restrained animated lower
 third. Prepared export packages include both `metadata.json` and a separate

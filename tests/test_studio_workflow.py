@@ -242,6 +242,46 @@ class CreativeQualityTests(unittest.TestCase):
         self.assertGreaterEqual(stats["p90_luma"], 190)
         self.assertGreaterEqual(stats["bright_ratio"], 0.18)
 
+    def test_color_region_metrics_measure_exposure_and_color_cast(self):
+        neutral = qa._color_region_stats(Image.new("RGB", (320, 180), (100, 100, 100)))
+        warm = qa._color_region_stats(Image.new("RGB", (320, 180), (180, 90, 60)))
+
+        self.assertAlmostEqual(neutral["red_blue_bias"], 0)
+        self.assertGreater(warm["luma"], neutral["luma"] + 6)
+        self.assertGreater(warm["red_blue_bias"], 100)
+
+    def test_creative_report_flags_sharp_adjacent_color_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project_dir = Path(directory)
+            part_paths = [project_dir / "s1.mp4", project_dir / "s2.mp4"]
+            for path in part_paths:
+                path.write_bytes(b"scene-part")
+            project = {
+                "id": "test-project",
+                "format": "reel",
+                "scenes": [
+                    {"scene_id": "s1", "render": {"part": "s1.mp4", "duration": 8}},
+                    {"scene_id": "s2", "render": {"part": "s2.mp4", "duration": 8}},
+                ],
+            }
+            with (
+                patch.object(qa.store, "project_dir", return_value=project_dir),
+                patch.object(qa.store, "project_file", side_effect=lambda _project_id, name: project_dir / name),
+                patch.object(
+                    qa,
+                    "_sample_color_region",
+                    side_effect=[
+                        ({"luma": 40, "red_blue_bias": 0}, ""),
+                        ({"luma": 90, "red_blue_bias": 30}, ""),
+                    ],
+                ),
+            ):
+                report = qa._creative_report(project, project_dir / "missing.mp4")
+
+        color = next(check for check in report["checks"] if check["id"] == "color_continuity")
+        self.assertEqual(color["status"], "warn")
+        self.assertEqual(color["issues"][0]["scene_id"], "s2")
+
     def test_motion_uses_a_restrained_zoom_range(self):
         zoom_in, _, _ = render_engine._motion_expr("slow_push", 180, True)
         zoom_out, _, _ = render_engine._motion_expr("slow_pull", 180, False)
