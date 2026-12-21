@@ -77,8 +77,8 @@ class VisualRelevanceTests(unittest.TestCase):
 
         queries = visuals.build_queries(scene, project)
 
-        self.assertEqual(queries[0], "phone camera closeup")
-        self.assertEqual(queries[1], "Orion Phone X phone camera closeup")
+        self.assertEqual(queries[0], "Orion Phone X phone camera closeup")
+        self.assertEqual(queries[1], "phone camera closeup")
         self.assertNotIn("Northstar Robotics phone camera closeup", queries)
 
     def test_generic_query_overlap_cannot_select_an_unrelated_subject(self):

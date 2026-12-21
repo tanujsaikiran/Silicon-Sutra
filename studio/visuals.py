@@ -930,14 +930,14 @@ def build_queries(scene: dict[str, Any], project: dict[str, Any] | None = None) 
         entity_type = str(entity.get("type") or "").lower()
         if (
             name
-            and entity_type in {"company", "product", "technology"}
+            and entity_type in {"company", "product", "person", "technology", "organization"}
             and len(name) > 2
             and name.casefold() in scene_text
         ):
             matched_entities.append((entity_type, name))
     matched_entities.sort(key=lambda item: (item[0] == "technology", -len(item[1])))
     if matched_entities and raw[0].strip():
-        raw.insert(1, f"{matched_entities[0][1]} {raw[0]}")
+        raw.insert(0, f"{matched_entities[0][1]} {raw[0]}")
     raw.extend(str(item) for item in scene.get("alternative_search_queries") or [])
     keyword_query = " ".join(str(item) for item in scene.get("keywords") or [] if str(item).strip())
     if keyword_query:
