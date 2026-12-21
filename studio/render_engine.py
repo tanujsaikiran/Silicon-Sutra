@@ -185,6 +185,22 @@ def _credit_lines(project: dict[str, Any], scene: dict[str, Any], asset: dict[st
     return source_line, visual_line
 
 
+def _editorial_lower_third(project: dict[str, Any], scene: dict[str, Any]) -> dict[str, str] | None:
+    scene_text = " ".join(
+        str(scene.get(key) or "")
+        for key in ("narration", "visual_description", "caption", "primary_search_query")
+    ).casefold()
+    entity_types = ("product", "company", "person", "organization", "technology")
+    for entity_type in entity_types:
+        for entity in (project.get("research") or {}).get("entities") or []:
+            if not isinstance(entity, dict) or str(entity.get("type") or "").lower() != entity_type:
+                continue
+            name = " ".join(str(entity.get("name") or "").split())
+            if name and len(name) > 2 and name.casefold() in scene_text:
+                return {"label": entity_type.replace("_", " "), "title": name[:64]}
+    return None
+
+
 def _save_voice(project_dir: Path, scene: dict[str, Any], result: Any) -> list[dict[str, Any]]:
     words = [
         {"start": round(float(item.start), 4), "end": round(float(item.end), 4), "word": str(item.word)}
@@ -301,8 +317,12 @@ def _render_scene_part(
     # --- 3. Captions / headline ------------------------------------------
     source_line, visual_line = _credit_lines(project, scene, asset)
     ass_path = workdir / f"s{index:03d}.ass"
+    caption_scene = {
+        **scene,
+        "editorial_lower_third": None if scene.get("visual_type") in {"chart", "map"} else _editorial_lower_third(project, scene),
+    }
     layout = captions.build_scene_ass(
-        scene,
+        caption_scene,
         words,
         path=ass_path,
         width=width,

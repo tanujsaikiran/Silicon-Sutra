@@ -294,6 +294,7 @@ def build_scene_ass(
         f"Style: Headline,{FONT_FAMILY},{headline_size},&H00FFFFFF,&H00FFFFFF,&H00101014,&H90000000,-1,0,0,0,100,100,0,0,1,4,2,7,60,60,60,1",
         f"Style: Caption,{FONT_FAMILY},{caption_font_size},&H00FFFFFF,&H00FFFFFF,&H00101014,&H90000000,-1,0,0,0,100,100,0,0,1,6,2,2,60,60,60,1",
         f"Style: Stat,{FONT_FAMILY},{42 if portrait else 30},&H00FFFFFF,&H00FFFFFF,&H00101014,&H90000000,-1,0,0,0,100,100,0,0,3,10,0,7,60,60,60,1",
+        f"Style: LowerThird,{FONT_FAMILY},{30 if portrait else 24},&H00FFFFFF,&H00FFFFFF,&H00101014,&HE6101014,-1,0,0,0,100,100,0,0,3,14,0,7,60,60,60,1",
         f"Style: Meta,{FONT_FAMILY},20,&H00C4A08E,&H00C4A08E,&H00101014,&H80000000,0,0,0,0,100,100,0,0,1,2,1,1,60,60,60,1",
         f"Style: Counter,{FONT_FAMILY},26,&H00FFFFFF,&H00FFFFFF,&H00101014,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,9,60,60,60,1",
         "",
@@ -325,6 +326,22 @@ def build_scene_ass(
         f"{{\\an7\\move({margin},{headline_y + 16},{margin},{headline_y},0,420)\\fad(230,190)}}{headline_join}",
         layer=1,
     )
+
+    lower_third = scene.get("editorial_lower_third")
+    if isinstance(lower_third, dict):
+        lower_label = _clean(lower_third.get("label")).upper()[:28]
+        lower_title = _clean(lower_third.get("title"))[:64]
+        if lower_label and lower_title:
+            title_size = 36 if portrait else 28
+            while title_size > (24 if portrait else 20) and _measure(lower_title, title_size) > max_text_width - 36:
+                title_size -= 2
+            lower_y = int(height * (0.665 if portrait else 0.735))
+            lower_text = (
+                f"{{\\an7\\move({margin - 18},{lower_y},{margin},{lower_y},0,320)\\fad(180,220)}}"
+                f"{{\\fs{18 if portrait else 15}\\c{CYAN}\\b1}}{lower_label}"
+                f"\\N{{\\fs{title_size}\\c{WHITE}}}{lower_title}"
+            )
+            add_event(0.35, min(duration, 4.8), "LowerThird", lower_text, layer=1)
 
     # Captions: one event per spoken word, active word highlighted.
     if layouts:

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import threading
 import unittest
@@ -140,6 +141,97 @@ class VisualRelevanceTests(unittest.TestCase):
 
 
 class CreativeQualityTests(unittest.TestCase):
+    def test_lower_third_uses_only_a_named_entity_in_scene_context(self):
+        project = {
+            "research": {
+                "entities": [
+                    {"name": "Orion Phone X", "type": "product"},
+                    {"name": "Northstar Robotics", "type": "company"},
+                ]
+            }
+        }
+        scene = {
+            "narration": "The Orion Phone X introduces a new camera system.",
+            "visual_description": "Close-up of the Orion Phone X camera.",
+        }
+
+        lower_third = render_engine._editorial_lower_third(project, scene)
+
+        self.assertEqual(lower_third, {"label": "product", "title": "Orion Phone X"})
+        self.assertIsNone(render_engine._editorial_lower_third(project, {"narration": "A generic robot arm."}))
+
+    def test_lower_third_renders_as_an_animated_card(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scene.ass"
+            captions.build_scene_ass(
+                {
+                    "scene_id": "s1",
+                    "narration": "Orion Phone X changes the market.",
+                    "caption": "A new camera system",
+                    "editorial_lower_third": {"label": "product", "title": "Orion Phone X"},
+                },
+                [],
+                path=path,
+                width=1080,
+                height=1920,
+                duration=6,
+                portrait=True,
+            )
+            text = path.read_text(encoding="utf-8")
+
+        self.assertIn("Style: LowerThird", text)
+        self.assertIn("PRODUCT", text)
+        self.assertIn("Orion Phone X", text)
+        self.assertIn("\\move(", text)
+
+    def test_export_writes_a_separate_creative_quality_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project_dir = Path(directory)
+            final_video = project_dir / "render" / "final.mp4"
+            final_video.parent.mkdir()
+            final_video.write_bytes(b"synthetic-video")
+            project = {
+                "id": "test-project",
+                "topic": "Test topic",
+                "render": {
+                    "path": "render/final.mp4",
+                    "width": 1080,
+                    "height": 1920,
+                    "fps": 30,
+                    "duration": 12,
+                },
+                "qa": {
+                    "status": "warn",
+                    "score": 92,
+                    "creative_report": {"status": "warn", "checks": [{"id": "pacing", "status": "warn"}]},
+                },
+                "script": {"title": "Test report export"},
+                "scenes": [],
+                "research": {"sources": []},
+            }
+
+            def update_project(_project_id, mutate):
+                mutate(project)
+                return project
+
+            with (
+                patch.object(jobs.store, "load_project", return_value=project),
+                patch.object(jobs.store, "project_file", return_value=final_video),
+                patch.object(jobs.store, "project_dir", return_value=project_dir),
+                patch.object(jobs.store, "relative_path", side_effect=lambda path: str(path)),
+                patch.object(jobs.store, "log"),
+                patch.object(jobs.store, "update_project", side_effect=update_project),
+            ):
+                exported = jobs.export_job("test-project")
+
+            report_path = project_dir / "exports" / "creative_quality.json"
+            metadata = json.loads((project_dir / "exports" / "metadata.json").read_text(encoding="utf-8"))
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(exported["creative_quality_url"], "/api/projects/test-project/exports/creative_quality.json")
+        self.assertEqual(metadata["creative_quality"], report)
+        self.assertEqual(report["checks"][0]["id"], "pacing")
+
     def test_caption_region_metrics_detect_bright_backgrounds(self):
         frame = Image.new("RGB", (320, 180), (12, 16, 24))
         draw = ImageDraw.Draw(frame)
@@ -268,6 +360,23 @@ class CreativeQualityTests(unittest.TestCase):
         diversity = next(check for check in report["checks"] if check["id"] == "visual_diversity")
         self.assertEqual(diversity["status"], "warn")
         self.assertEqual(diversity["issues"][0]["scene_id"], "s2")
+
+    def test_creative_report_flags_scenes_longer_than_twelve_seconds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = {
+                "id": "test-project",
+                "format": "reel",
+                "scenes": [
+                    {"scene_id": "s1", "render": {"duration": 12.1}},
+                    {"scene_id": "s2", "render": {"duration": 12.0}},
+                ],
+            }
+            with patch.object(qa.store, "project_dir", return_value=Path(directory)):
+                report = qa._creative_report(project, Path(directory) / "missing.mp4")
+
+        pacing = next(check for check in report["checks"] if check["id"] == "pacing")
+        self.assertEqual(pacing["status"], "warn")
+        self.assertEqual([issue["scene_id"] for issue in pacing["issues"]], ["s1"])
 
 
 if __name__ == "__main__":

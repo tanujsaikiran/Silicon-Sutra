@@ -100,8 +100,12 @@ publisher attribution, narration captions, and subtle moving-footage crops.
 The Studio renderer also uses scene-aware fade/slide transitions, a restrained
 smoothed colour normalization pass, and smoother narration tails. Its separate
 creative QA report checks visual relevance and repetition, long static
-intervals, pacing, caption sizing and rendered contrast, and narration/music
-balance across the scene stems.
+intervals, scenes exceeding a 12-second pacing target, caption sizing and
+rendered contrast, and narration/music balance across the scene stems. Relevant
+scenes can also identify researched
+products, companies, people, or technologies with a restrained animated lower
+third. Prepared export packages include both `metadata.json` and a separate
+downloadable `creative_quality.json` report alongside the MP4.
 The visual direction takes broad cues from editorial tech explainers rather than
 reproducing another creator's exact artwork or layout. The referenced Instagram
 reel videos could not be played during analysis, so their editing rhythm was not
