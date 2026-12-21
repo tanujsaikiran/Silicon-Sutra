@@ -18,7 +18,7 @@ from typing import Any
 
 from PIL import Image, ImageStat
 
-from studio import store
+from studio import stickers, store
 from studio.util import now_iso, probe
 
 FAIL = "fail"
@@ -265,6 +265,33 @@ def _visual_tokens(asset: dict[str, Any]) -> set[str]:
         token for token in re.findall(r"[a-z0-9]{3,}", text)
         if token not in ignored
     }
+
+
+def _sample_sticker_region(
+    video: Path,
+    moment: float,
+    bounds: tuple[int, int, int],
+) -> tuple[dict[str, float] | None, str]:
+    x, y, size = bounds
+    code, stdout, stderr = _run_capture(
+        [
+            "ffmpeg", "-v", "error", "-ss", f"{max(0.0, moment):.3f}",
+            "-i", str(video), "-frames:v", "1",
+            "-vf", f"crop={size}:{size}:{x}:{y}",
+            "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+        ],
+        timeout=60,
+    )
+    if code != 0 or not stdout:
+        return None, f"frame sample failed: {stderr[-200:]}"
+    try:
+        with Image.open(BytesIO(stdout)) as frame:
+            sample = frame.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
+            pixels = list(sample.getdata())
+        bright = sum(1 for red, green, blue in pixels if min(red, green, blue) >= 180)
+        return {"bright_ratio": bright / max(1, len(pixels))}, ""
+    except OSError as exc:
+        return None, f"frame sample could not be decoded: {exc}"
 
 
 def _creative_report(project: dict[str, Any], final_path: Path) -> dict[str, Any]:
@@ -954,6 +981,188 @@ def evaluate(project: dict[str, Any]) -> dict[str, Any]:
                     )
                 )
     add("visual_dedupe", "No duplicate visuals", dup_issues, "Every scene uses a distinct visual")
+
+    # --- Topic-aware sticker artwork ------------------------------------
+    sticker_scene_count = 0
+    sticker_relevance_issues: list[dict[str, Any]] = []
+    sticker_asset_issues: list[dict[str, Any]] = []
+    sticker_visibility_issues: list[dict[str, Any]] = []
+    sticker_position_issues: list[dict[str, Any]] = []
+    sticker_overlap_issues: list[dict[str, Any]] = []
+    sticker_timing_issues: list[dict[str, Any]] = []
+
+    for scene in scenes:
+        metadata = scene.get("visual_metadata")
+        if not isinstance(metadata, dict):
+            continue
+        sticker_id = str(metadata.get("sticker_id") or "none")
+        if sticker_id == "none" or not metadata.get("enabled", True):
+            continue
+        sticker_scene_count += 1
+        sid = str(scene.get("scene_id") or "?")
+        asset = stickers.STICKERS.get(sticker_id)
+        if asset is None:
+            sticker_asset_issues.append(
+                _issue("sticker_assets", "sticker_asset_missing", FAIL, f"{sid}: sticker '{sticker_id}' is not in the controlled catalogue.", sid)
+            )
+            continue
+        if metadata.get("sticker_category") != asset.category:
+            sticker_asset_issues.append(
+                _issue("sticker_assets", "sticker_category_mismatch", FAIL, f"{sid}: sticker category does not match the catalogue asset.", sid)
+            )
+        if stickers.relevance_score(sticker_id, scene) == 0:
+            sticker_relevance_issues.append(
+                _issue("sticker_relevance", "sticker_subject_mismatch", WARN, f"{sid}: selected illustration has no clear keyword match to the narration or visual plan.", sid)
+            )
+
+        part = scene.get("render") or {}
+        part_path = store.project_file(project_id, part.get("part")) if part.get("part") else None
+        if part_path is None or not part_path.is_file():
+            continue
+        if (
+            part.get("sticker_id") != sticker_id
+            or not part.get("sticker_visible")
+        ):
+            sticker_visibility_issues.append(
+                _issue("sticker_visibility", "sticker_not_rendered", FAIL, f"{sid}: the enabled sticker is missing from the rendered scene.", sid)
+            )
+            continue
+
+        position = str(metadata.get("screen_position") or "")
+        if position not in stickers.SCREEN_POSITIONS:
+            sticker_position_issues.append(
+                _issue("sticker_position", "sticker_position_invalid", FAIL, f"{sid}: sticker position is not a supported safe-area location.", sid)
+            )
+            continue
+        try:
+            entrance = float(metadata.get("entrance_time") or 0.0)
+            exit_time = float(metadata.get("exit_time") or 0.0)
+            animation_duration = float(metadata.get("animation_duration") or 0.0)
+            narration_start = float(metadata.get("narration_start") or 0.0)
+            narration_end = float(metadata.get("narration_end") or 0.0)
+            scale = float(metadata.get("scale") or 1.0)
+            scene_duration = float(part.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            entrance = exit_time = animation_duration = narration_start = narration_end = scale = scene_duration = 0.0
+        if (
+            animation_duration <= 0
+            or entrance < 0
+            or exit_time <= entrance
+            or scene_duration <= 0
+            or exit_time > scene_duration + 0.1
+            or narration_end <= narration_start
+            or str(metadata.get("animation_type") or "") not in stickers.ANIMATION_TYPES
+        ):
+            sticker_timing_issues.append(
+                _issue("sticker_timing", "sticker_timing_invalid", FAIL, f"{sid}: sticker animation or narration timing is invalid.", sid)
+            )
+        expected_start = float(scene.get("start_time") or 0.0)
+        expected_end = float(scene.get("end_time") or 0.0)
+        if expected_end > expected_start and (
+            abs(narration_start - expected_start) > 0.5
+            or abs(narration_end - expected_end) > 0.5
+        ):
+            sticker_timing_issues.append(
+                _issue("sticker_timing", "sticker_narration_timing_drift", WARN, f"{sid}: sticker narration timing differs from the planned scene timing.", sid)
+            )
+
+        width = int(part.get("width") or timeline.get("width") or (1920 if not portrait else 1080))
+        height = int(part.get("height") or timeline.get("height") or (1080 if not portrait else 1920))
+        x, y, sticker_size = stickers.sticker_bounds(
+            position,
+            width=width,
+            height=height,
+            scale=max(0.55, min(1.25, scale or 1.0)),
+        )
+        if x < 0 or y < 0 or x + sticker_size > width or y + sticker_size > height:
+            sticker_position_issues.append(
+                _issue("sticker_position", "sticker_out_of_frame", FAIL, f"{sid}: sticker extends beyond the rendered frame.", sid)
+            )
+
+        caption_y = int(part.get("caption_y") or height * (0.80 if portrait else 0.92))
+        font_sizes = [
+            int(value)
+            for value in (part.get("caption_font_sizes") or [])
+            if str(value).isdigit()
+        ]
+        caption_size = max(font_sizes or [64 if portrait else 48])
+        caption_top = max(0, caption_y - int(caption_size * 2.15))
+        caption_bottom = min(height, caption_y + int(caption_size * 0.25))
+        if y < caption_bottom and y + sticker_size > caption_top:
+            sticker_overlap_issues.append(
+                _issue("sticker_caption_overlap", "sticker_caption_overlap", FAIL, f"{sid}: sticker placement overlaps the narration-caption safe area.", sid)
+            )
+        sample_moment = min(
+            max(0.0, entrance + min(0.8, animation_duration)),
+            max(0.0, exit_time - 0.1),
+        )
+        sample, sample_error = _sample_sticker_region(
+            part_path,
+            sample_moment,
+            (x, y, sticker_size),
+        )
+        if sample and sample["bright_ratio"] < 0.08:
+            sticker_visibility_issues.append(
+                _issue("sticker_visibility", "sticker_low_contrast", WARN, f"{sid}: the sticker region is unusually dark; check contrast against the selected visual.", sid)
+            )
+        elif sample_error:
+            store.log(project_id, "qa", f"{sid}: sticker visibility sample skipped: {sample_error}", "warn")
+
+    no_active_stickers = sticker_scene_count == 0
+    add(
+        "sticker_relevance",
+        "Sticker and narration relevance",
+        sticker_relevance_issues,
+        "Enabled stickers match their scene concepts",
+        skipped="No scenes intentionally use stickers" if no_active_stickers else None,
+    )
+    add(
+        "sticker_assets",
+        "Sticker catalogue assets",
+        sticker_asset_issues,
+        "Every enabled sticker exists in the local catalogue",
+        skipped="No scenes intentionally use stickers" if no_active_stickers else None,
+    )
+    add(
+        "sticker_visibility",
+        "Sticker visibility",
+        sticker_visibility_issues,
+        "Enabled stickers appear in rendered scenes",
+        skipped="No scenes intentionally use stickers" if no_active_stickers else None,
+    )
+    add(
+        "sticker_position",
+        "Sticker safe-area positioning",
+        sticker_position_issues,
+        "Sticker bounds fit the rendered frame",
+        skipped="No scenes intentionally use stickers" if no_active_stickers else None,
+    )
+    add(
+        "sticker_caption_overlap",
+        "Sticker and caption overlap",
+        sticker_overlap_issues,
+        "Sticker placements avoid the caption safe area",
+        skipped="No scenes intentionally use stickers" if no_active_stickers else None,
+    )
+    add(
+        "sticker_timing",
+        "Sticker animation timing",
+        sticker_timing_issues,
+        "Sticker entrances and exits fit narration timing",
+        skipped="No scenes intentionally use stickers" if no_active_stickers else None,
+    )
+    density_issues: list[dict[str, Any]] = []
+    if scenes and sticker_scene_count / len(scenes) > 0.8 and len(scenes) >= 5:
+        density_issues.append(
+            _issue("sticker_density", "sticker_density_high", WARN, f"{sticker_scene_count}/{len(scenes)} scenes use stickers; leave visual breathing room.")
+        )
+    add(
+        "sticker_density",
+        "Sticker animation density",
+        density_issues,
+        f"{sticker_scene_count}/{len(scenes)} scenes use sticker illustrations",
+        skipped="No scenes intentionally use stickers" if no_active_stickers else None,
+    )
 
     # --- Rendered scene parts, subtitles, per-scene A/V -------------------
     part_issues: list[dict[str, Any]] = []

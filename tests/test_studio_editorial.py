@@ -5,6 +5,51 @@ from studio import editorial
 
 
 class ScriptGenerationTests(unittest.TestCase):
+    def test_batch_short_prompt_targets_under_one_minute(self):
+        prompt = editorial._script_prompt(
+            {
+                "id": "test-short",
+                "topic": "A technology update",
+                "format": "short",
+                "target_duration": 50,
+                "batch_root_id": "test-package",
+            },
+            {},
+        )
+
+        self.assertIn("TARGET: 50 seconds", prompt)
+        self.assertIn("120 to 140 spoken words", prompt)
+        self.assertIn("one clear central question or takeaway", prompt)
+        self.assertIn("compare the same capability or evidence", prompt)
+
+    def test_coherence_review_flags_unrelated_comparison_claims(self):
+        project = {
+            "id": "test-project",
+            "topic": "Claude versus ChatGPT",
+        }
+        scenes = [
+            {"scene_id": "s1", "narration": "Can a new price tier save both models from a safety incident?"},
+            {"scene_id": "s2", "narration": "The companies also announced unrelated biology programs."},
+        ]
+        with patch.object(
+            editorial.gemini,
+            "generate_json",
+            return_value={
+                "status": "revise",
+                "issues": ["s1: the price tier is not connected to the safety incident."],
+            },
+        ) as generate:
+            issues = editorial._review_script_coherence(
+                project, {"key_facts": []}, scenes
+            )
+
+        self.assertEqual(
+            issues,
+            ["s1: the price tier is not connected to the safety incident."],
+        )
+        self.assertIn("Claude versus ChatGPT", generate.call_args.args[0])
+        self.assertIn("one meaningful", generate.call_args.args[0])
+
     def test_chart_data_requires_a_valid_source_reference(self):
         raw = {
             "narration": "Revenue rose from ten billion to twelve billion dollars.",
@@ -80,6 +125,7 @@ class ScriptGenerationTests(unittest.TestCase):
                 self._response(18),
                 self._response(18),
                 self._expanded_response(),
+                {"status": "pass", "issues": []},
             ],
         ) as generate, patch.object(editorial.store, "set_stage"), patch.object(
             editorial.store, "update_project"
@@ -87,7 +133,7 @@ class ScriptGenerationTests(unittest.TestCase):
             result = editorial.generate_script(project)
 
         self.assertEqual(result["title"], "A technology update")
-        self.assertEqual(generate.call_count, 4)
+        self.assertEqual(generate.call_count, 5)
         retry_prompt = generate.call_args_list[1].args[0]
         self.assertIn("target 145-165 spoken words", retry_prompt)
         self.assertIn("expected 115-195 spoken words, got 102", retry_prompt)
@@ -98,6 +144,34 @@ class ScriptGenerationTests(unittest.TestCase):
         persisted = dict(project)
         update_project.call_args.args[1](persisted)
         self.assertEqual(len(persisted["scenes"]), 6)
+
+    def test_script_generation_retries_when_coherence_review_fails(self):
+        project = {
+            "id": "test-project",
+            "topic": "Claude versus ChatGPT",
+            "format": "reel",
+            "research": {"sources": []},
+        }
+        with patch.object(
+            editorial.gemini,
+            "generate_json",
+            side_effect=[self._response(20), self._response(20)],
+        ) as generate, patch.object(
+            editorial,
+            "_review_script_coherence",
+            side_effect=[
+                ["s1: the hook connects pricing to an unrelated safety incident."],
+                [],
+            ],
+        ), patch.object(editorial.store, "set_stage"), patch.object(
+            editorial.store, "update_project"
+        ), patch.object(editorial.store, "log"):
+            result = editorial.generate_script(project)
+
+        self.assertEqual(result["title"], "A technology update")
+        self.assertEqual(generate.call_count, 2)
+        self.assertIn("editorial coherence review failed", generate.call_args.args[0])
+        self.assertIn("one clear throughline", generate.call_args.args[0])
 
 
 if __name__ == "__main__":

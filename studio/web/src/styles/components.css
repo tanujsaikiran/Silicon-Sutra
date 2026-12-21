@@ -674,6 +674,12 @@ a.ref-chip:hover {
   font-variant-numeric: tabular-nums;
 }
 
+.stage-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
 /* --- Loading / empty / error / notices ------------------------------------------------------ */
 
 .loading-wrap {

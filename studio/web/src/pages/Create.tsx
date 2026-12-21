@@ -19,11 +19,18 @@ import { errorMessage, post } from "../lib/api";
 import { useStudio } from "../state/StudioContext";
 import { Button, Card, CardHead, Pill, SectionTitle } from "../components/UI";
 
-const EXAMPLES = [
+const TOPIC_EXAMPLES = [
   "Why AI data centers are straining the power grid",
   "How humanoid robots are entering factories",
   "The EU AI Act's first enforcement wave",
   "Apple's on-device AI strategy, explained",
+];
+
+const SEARCH_EXAMPLES = [
+  "Search trending AI topics online and generate a video",
+  "Top breaking tech news today",
+  "Latest semiconductor and GPU chip news",
+  "Trending robotics or autonomous vehicle story",
 ];
 
 const FORMAT_CARDS = [
@@ -52,14 +59,17 @@ const RUN_STEPS = [
 export default function Create() {
   const navigate = useNavigate();
   const { config, settings, rememberProject, toast } = useStudio();
+  const [requestMode, setRequestMode] = useState<"search" | "topic">("search");
   const [topic, setTopic] = useState("");
+  const [videoPack, setVideoPack] = useState<"default" | "single">("default");
   const [format, setFormat] = useState<string>(settings?.default_format || "reel");
   const [tone, setTone] = useState<string>(settings?.default_tone || "authoritative");
   const [duration, setDuration] = useState<number>(Number(settings?.target_duration || 55));
   const [sources, setSources] = useState("");
   const [instructions, setInstructions] = useState("");
-  const [busy, setBusy] = useState<"research" | "draft" | null>(null);
+  const [busy, setBusy] = useState<"auto" | "research" | "draft" | "discover" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [discovered, setDiscovered] = useState<{ best_topic?: string; reasoning?: string; candidates?: any[] } | null>(null);
 
   const maxDuration = format === "long" ? 420 : 90;
   const minDuration = format === "long" ? 300 : 20;
@@ -85,9 +95,47 @@ export default function Create() {
     }
   };
 
-  const submit = async (mode: "research" | "draft") => {
+  const discoverTopics = async () => {
+    setBusy("discover");
+    setError(null);
+    try {
+      const result = await post("/api/topics/discover", {
+        query: topic.trim() || "trending technology news today",
+        limit: 5,
+      });
+      setDiscovered(result);
+      if (result?.candidates?.length) {
+        toast(`Found ${result.candidates.length} trending topics`, "success");
+      } else {
+        toast("No live trending headlines found — try a different query", "info");
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+      toast(errorMessage(err), "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const pickDiscoveredTopic = (candidate: any) => {
+    setTopic(candidate.topic || "");
+    if (candidate.url) {
+      setSources((prev) => {
+        const existing = prev.split(/[\n,]+/).map((item) => item.trim()).filter(Boolean);
+        return existing.includes(candidate.url) ? prev : [candidate.url, ...existing].slice(0, 6).join("\n");
+      });
+    }
+    setRequestMode("topic");
+    toast("Topic selected — ready to generate", "success");
+  };
+
+  const submit = async (mode: "auto" | "research" | "draft") => {
     if (!topic.trim()) {
-      setError("Write a topic first — one sentence is enough.");
+      setError(
+        requestMode === "search"
+          ? "Enter what you want AI to search for — e.g. 'trending AI topics today'."
+          : "Write a topic first — one sentence is enough.",
+      );
       return;
     }
     setBusy(mode);
@@ -95,9 +143,12 @@ export default function Create() {
     try {
       const payload = {
         topic: topic.trim(),
-        format,
+        request_mode: requestMode,
+        search_request: requestMode === "search" ? topic.trim() : "",
+        video_pack: videoPack,
+        format: videoPack === "default" ? "long" : format,
         tone,
-        target_duration: format === "long" ? duration : durationValue,
+        target_duration: videoPack === "default" ? 360 : format === "long" ? duration : durationValue,
         sources: sources
           .split(/[\n,]+/)
           .map((item) => item.trim())
@@ -107,13 +158,18 @@ export default function Create() {
       const created = await post("/api/projects", payload);
       const project = created.project;
       rememberProject(project.id);
-      if (mode === "research") {
+      if (mode === "auto") {
+        await post(`/api/projects/${project.id}/auto-run`, {});
+        toast("Automated pipeline started — running straight through Render & QA", "success");
+        navigate(`/projects/${project.id}/render`);
+      } else if (mode === "research") {
         await post(`/api/projects/${project.id}/research`, {});
         toast("Project created — research is running", "success");
+        navigate(`/projects/${project.id}/script`);
       } else {
         toast("Draft saved", "success");
+        navigate(`/projects/${project.id}/script`);
       }
-      navigate(`/projects/${project.id}/script`);
     } catch (err) {
       setError(errorMessage(err));
       toast(errorMessage(err), "error");
@@ -127,19 +183,66 @@ export default function Create() {
       <SectionTitle
         eyebrow="Create"
         title="What should we decode today?"
-        sub="Give the studio a topic. It gathers sources, builds a factual brief and structured scene plan, finds the visuals, and holds at a storyboard review before any expensive render."
+        sub="Choose Search to have AI find trending topics online, or enter your own Topic. The pipeline runs automatically straight through Render & Preview — jump into any section afterward if you want changes."
       />
 
       <div className="create-grid">
         <Card className="create-form-card">
           <div className="form-block">
-            <label className="field-label" htmlFor="topic">
-              Topic or story angle
-            </label>
+            <div className="field-label">Input mode</div>
+            <div className="mode-grid">
+              <button
+                type="button"
+                className={`mode-card ${requestMode === "search" ? "active" : ""}`}
+                onClick={() => {
+                  setRequestMode("search");
+                  setError(null);
+                }}
+              >
+                <span className="mode-icon"><Search size={18} /></span>
+                <span className="mode-text">
+                  <strong>1. Search</strong>
+                  <small>AI searches trending topics online &amp; generates</small>
+                </span>
+                {requestMode === "search" && <CheckCircle2 size={17} className="format-check" />}
+              </button>
+              <button
+                type="button"
+                className={`mode-card ${requestMode === "topic" ? "active" : ""}`}
+                onClick={() => {
+                  setRequestMode("topic");
+                  setError(null);
+                }}
+              >
+                <span className="mode-icon"><FileText size={18} /></span>
+                <span className="mode-text">
+                  <strong>2. Topic</strong>
+                  <small>Use a specific topic or story angle you provide</small>
+                </span>
+                {requestMode === "topic" && <CheckCircle2 size={17} className="format-check" />}
+              </button>
+            </div>
+          </div>
+
+          <div className="form-block">
+            <div className="field-label-row">
+              <label className="field-label" htmlFor="topic">
+                {requestMode === "search" ? "Search request (trending / online)" : "Topic or story angle"}
+              </label>
+              {requestMode === "search" && (
+                <Button variant="soft" size="sm" icon={<Search size={14} />} loading={busy === "discover"} disabled={busy !== null} onClick={discoverTopics}>
+                  Find trending topics
+                </Button>
+              )}
+            </div>
             <textarea
               id="topic"
               className="textarea textarea-lg"
-              placeholder="e.g. Why AI data centers are straining the power grid"
+              placeholder={
+                requestMode === "search"
+                  ? "e.g. Search trending AI topics online and generate a video"
+                  : "e.g. Why AI data centers are straining the power grid"
+              }
               value={topic}
               maxLength={220}
               onChange={(event) => setTopic(event.target.value)}
@@ -147,7 +250,7 @@ export default function Create() {
             <div className="field-foot">
               <div className="example-chips">
                 <span className="muted-label">Try:</span>
-                {EXAMPLES.map((example) => (
+                {(requestMode === "search" ? SEARCH_EXAMPLES : TOPIC_EXAMPLES).map((example) => (
                   <button key={example} type="button" className="chip" onClick={() => setTopic(example)}>
                     {example}
                   </button>
@@ -155,34 +258,103 @@ export default function Create() {
               </div>
               <span className="char-count">{topic.length}/220</span>
             </div>
+
+            {requestMode === "search" && discovered && (
+              <div className="discover-panel">
+                <div className="discover-head">
+                  <Sparkles size={15} />
+                  <span>
+                    <strong>Live trending picks</strong>
+                    {discovered.reasoning ? ` — ${discovered.reasoning}` : ""}
+                  </span>
+                </div>
+                {discovered.candidates?.length ? (
+                  <div className="discover-list">
+                    {discovered.candidates.map((item, index) => (
+                      <div className="discover-item" key={`${item.url || item.topic}-${index}`}>
+                        <div className="discover-item-text">
+                          <strong>{item.topic}</strong>
+                          <small>
+                            {item.publisher ? `${item.publisher} · ` : ""}
+                            {item.why_trending || item.summary}
+                          </small>
+                        </div>
+                        <Button variant="ghost" size="sm" icon={<ArrowRight size={13} />} onClick={() => pickDiscoveredTopic(item)}>
+                          Use
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="field-hint">No candidates returned — you can still click Generate video automatically and AI will search directly.</p>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="form-block">
-            <div className="field-label">Format</div>
-            <div className="format-grid">
-              {FORMAT_CARDS.map((item) => {
-                const active = format === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`format-card ${active ? "active" : ""}`}
-                    onClick={() => pickFormat(item.id)}
-                  >
-                    <span className={`format-frame ${item.id === "long" ? "landscape" : ""}`}>
-                      <span />
-                    </span>
-                    <span className="format-text">
-                      <strong>{item.title}</strong>
-                      <small>{item.ratio} · {item.res}</small>
-                      <small>{item.length} · {item.note}</small>
-                    </span>
-                    {active && <CheckCircle2 size={17} className="format-check" />}
-                  </button>
-                );
-              })}
+            <div className="field-label">Video count</div>
+            <div className="mode-grid">
+              <button
+                type="button"
+                className={`mode-card ${videoPack === "default" ? "active" : ""}`}
+                onClick={() => setVideoPack("default")}
+              >
+                <span className="mode-icon"><Clapperboard size={18} /></span>
+                <span className="mode-text">
+                  <strong>Default · 4 videos</strong>
+                  <small>3 news Shorts (up to 60 seconds) + 1 longer multi-story roundup</small>
+                </span>
+                {videoPack === "default" && <CheckCircle2 size={17} className="format-check" />}
+              </button>
+              <button
+                type="button"
+                className={`mode-card ${videoPack === "single" ? "active" : ""}`}
+                onClick={() => setVideoPack("single")}
+              >
+                <span className="mode-icon"><MonitorPlay size={18} /></span>
+                <span className="mode-text">
+                  <strong>1 video</strong>
+                  <small>Create one video using the selected format</small>
+                </span>
+                {videoPack === "single" && <CheckCircle2 size={17} className="format-check" />}
+              </button>
             </div>
+            {videoPack === "default" && (
+              <p className="field-hint">
+                Searches for three distinct current stories, makes one Short per story, then creates a longer video that covers more news.
+              </p>
+            )}
           </div>
+
+          {videoPack === "single" && (
+            <div className="form-block">
+              <div className="field-label">Format</div>
+              <div className="format-grid">
+                {FORMAT_CARDS.map((item) => {
+                  const active = format === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`format-card ${active ? "active" : ""}`}
+                      onClick={() => pickFormat(item.id)}
+                    >
+                      <span className={`format-frame ${item.id === "long" ? "landscape" : ""}`}>
+                        <span />
+                      </span>
+                      <span className="format-text">
+                        <strong>{item.title}</strong>
+                        <small>{item.ratio} · {item.res}</small>
+                        <small>{item.length} · {item.note}</small>
+                      </span>
+                      {active && <CheckCircle2 size={17} className="format-check" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="form-row">
             <div className="form-block">
@@ -201,7 +373,7 @@ export default function Create() {
                 ))}
               </div>
             </div>
-            <div className="form-block">
+            {videoPack === "single" && <div className="form-block">
               <div className="field-label">
                 Target duration <span className="field-value">{format === "long" ? `${Math.round(durationValue / 60)} min` : `${durationValue} seconds`}</span>
               </div>
@@ -223,7 +395,7 @@ export default function Create() {
                   ? "Long-form scripts run 20–30 scenes. Rendering takes proportionally longer."
                   : "Reels and Shorts land best at 45–60 seconds. The QA gate warns if the final render drifts far from this target."}
               </p>
-            </div>
+            </div>}
           </div>
 
           <div className="form-block">
@@ -256,19 +428,26 @@ export default function Create() {
           {error && <div className="inline-error"><CircleAlert size={15} /> {error}</div>}
 
           <div className="form-actions">
-            <Button variant="primary" size="lg" icon={<Sparkles size={17} />} loading={busy === "research"} disabled={busy !== null} onClick={() => submit("research")}>
-              Create project &amp; run research
+            <Button variant="primary" size="lg" icon={<Sparkles size={17} />} loading={busy === "auto"} disabled={busy !== null} onClick={() => submit("auto")}>
+              {videoPack === "default" ? "Generate 4 videos automatically" : "Generate video automatically"}
             </Button>
-            <Button variant="ghost" size="lg" loading={busy === "draft"} disabled={busy !== null} onClick={() => submit("draft")}>
+            <Button variant="soft" size="lg" loading={busy === "research"} disabled={busy !== null || videoPack === "default"} onClick={() => submit("research")}>
+              Step-by-step (Script)
+            </Button>
+            <Button variant="ghost" size="lg" loading={busy === "draft"} disabled={busy !== null || videoPack === "default"} onClick={() => submit("draft")}>
               Save as draft
             </Button>
           </div>
-          <p className="form-note">Nothing is rendered until you approve the storyboard. Research and script use ~1 minute and a few Gemini calls.</p>
+          <p className="form-note">
+            {videoPack === "default"
+              ? "The package runs each video through research, scripting, visuals, voice, render and QA. You can stop the run from the render screen."
+              : <>Automated run goes straight through {requestMode === "search" ? "Trending Search → " : ""}Research → Script → Visuals → Voice → Render &amp; QA with no manual pauses. Once rendered, jump to any section to make edits.</>}
+          </p>
         </Card>
 
         <div className="create-side">
           <Card>
-            <CardHead title="Your production run" sub="Fully automated, with a review gate before voice and render." icon={<LayoutTemplate size={17} />} />
+            <CardHead title="Your production run" sub="Runs automatically through Render & Preview — edit any section after if needed." icon={<LayoutTemplate size={17} />} />
             <div className="run-steps">
               {RUN_STEPS.map((step, index) => {
                 const Icon = step.icon;

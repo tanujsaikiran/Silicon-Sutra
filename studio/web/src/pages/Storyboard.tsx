@@ -26,6 +26,7 @@ import { post } from "../lib/api";
 import { ACTIVE_STATUSES, PROVIDER_LABEL, VISUAL_TYPES, aspectFor, clock, fmtDim, titleCase } from "../lib/format";
 import { useAction } from "../lib/useAction";
 import { Button, Card, CardHead, EmptyState, Modal, Pill, ScoreRing, SectionTitle } from "../components/UI";
+import StickerStudio from "../components/StickerStudio";
 
 type Ctx = { project: any; projectId: string; refresh: () => Promise<void> };
 
@@ -33,7 +34,12 @@ function isOriginal(asset: any): boolean {
   return asset?.provider === "silicon_sutra" || asset?.provider === "gemini" || asset?.kind === "graphic";
 }
 
-export default function Storyboard({ project, projectId }: Ctx) {
+function isVideoUrl(url?: string | null): boolean {
+  if (!url) return false;
+  return /\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(url);
+}
+
+export default function Storyboard({ project, projectId, refresh }: Ctx) {
   const { busy, run } = useAction();
   const working = ACTIVE_STATUSES.has(project.status);
   const scenes: any[] = project.scenes || [];
@@ -42,6 +48,7 @@ export default function Storyboard({ project, projectId }: Ctx) {
   const [altSceneId, setAltSceneId] = useState<string | null>(null);
   const [previewAsset, setPreviewAsset] = useState<any | null>(null);
   const [regenSceneId, setRegenSceneId] = useState<string | null>(null);
+  const [previewScene, setPreviewScene] = useState<any | null>(null);
 
   const altScene = useMemo(() => scenes.find((scene) => scene.scene_id === altSceneId) || null, [scenes, altSceneId]);
   const counts = useMemo(() => {
@@ -161,7 +168,13 @@ export default function Storyboard({ project, projectId }: Ctx) {
                 {selected ? (
                   selected.kind === "video" && !isOriginal(selected) ? (
                     <button type="button" className="sb-thumb-btn" onClick={() => setPreviewAsset(selected)} aria-label={`Preview ${scene.scene_id} visual`}>
-                      <img src={selected.thumb_url || selected.poster_url || selected.preview_url} alt={selected.title || scene.scene_id} loading="lazy" />
+                      {(() => {
+                        const thumbSrc = selected.poster_url || (!isVideoUrl(selected.thumb_url) ? selected.thumb_url : "");
+                        if (thumbSrc) {
+                          return <img src={thumbSrc} alt={selected.title || scene.scene_id} loading="lazy" />;
+                        }
+                        return <video src={selected.local_url || selected.preview_url || selected.thumb_url} preload="metadata" muted playsInline />;
+                      })()}
                       <span className="sb-play"><Play size={18} /></span>
                       {selected.duration ? <span className="sb-duration">{clock(selected.duration)}</span> : null}
                     </button>
@@ -196,6 +209,14 @@ export default function Storyboard({ project, projectId }: Ctx) {
                 </div>
 
                 <p className="sb-narration">{scene.narration}</p>
+
+                <StickerStudio
+                  projectId={projectId}
+                  scene={scene}
+                  disabled={working}
+                  onPreview={setPreviewScene}
+                  refresh={refresh}
+                />
 
                 {selected ? (
                   <>
@@ -298,6 +319,14 @@ export default function Storyboard({ project, projectId }: Ctx) {
 
       {previewAsset && <AssetPreviewModal asset={previewAsset} onClose={() => setPreviewAsset(null)} />}
 
+      {previewScene && (
+        <SceneStickerPreview
+          scene={previewScene}
+          portrait={project.format !== "long"}
+          onClose={() => setPreviewScene(null)}
+        />
+      )}
+
       {regenSceneId && (
         <RegenerateSceneModal
           projectId={projectId}
@@ -307,6 +336,54 @@ export default function Storyboard({ project, projectId }: Ctx) {
         />
       )}
     </>
+  );
+}
+
+function SceneStickerPreview({
+  scene,
+  portrait,
+  onClose,
+}: {
+  scene: any;
+  portrait: boolean;
+  onClose: () => void;
+}) {
+  const asset = scene.visual?.selected || {};
+  const metadata = scene.visual_metadata || {};
+  const videoUrl = asset.kind === "video"
+    ? asset.local_url || asset.preview_url
+    : "";
+  const imageUrl = asset.poster_url || asset.thumb_url || asset.local_url || asset.preview_url || "";
+  const stickerUrl = metadata.sticker_id && metadata.sticker_id !== "none"
+    ? `/api/stickers/${metadata.sticker_id}/preview?animation_type=${encodeURIComponent(metadata.animation_type || "fade_in")}&sequence_id=${encodeURIComponent(metadata.sequence_id || "none")}`
+    : "";
+  const position = String(metadata.screen_position || "upper_right");
+
+  return (
+    <Modal open onClose={onClose} title="Scene illustration preview" subtitle={`${scene.scene_id} · ${scene.caption || "Untitled scene"}`} wide>
+      <div className={`sticker-scene-preview ${portrait ? "portrait" : "landscape"}`}>
+        {videoUrl && isVideoUrl(videoUrl) ? (
+          <video src={videoUrl} poster={imageUrl || undefined} autoPlay loop muted playsInline />
+        ) : imageUrl ? (
+          <img className="sticker-scene-background" src={imageUrl} alt="" />
+        ) : (
+          <div className="sticker-scene-placeholder">Silicon Sutra · Original scene preview</div>
+        )}
+        <div className="sticker-scene-shade" />
+        <div className="sticker-scene-title">{scene.caption || scene.primary_search_query}</div>
+        {stickerUrl && (
+          <img
+            className={`sticker-scene-art position-${position}`}
+            src={stickerUrl}
+            alt={`${metadata.primary_concept || metadata.sticker_id} animated illustration`}
+            style={{ width: `${(portrait ? 28 : 16) * Number(metadata.scale || 1)}%` }}
+          />
+        )}
+        <div className="sticker-scene-caption">{scene.narration}</div>
+        <div className="sticker-scene-brand">SILICON SUTRA · SCENE PREVIEW</div>
+      </div>
+      <p className="sticker-preview-note">Preview uses a representative still from the selected visual; final footage motion, word-timed captions, and narration are composed during render.</p>
+    </Modal>
   );
 }
 
@@ -391,7 +468,16 @@ function AlternativesModal({
             return (
               <div className={`alt-card ${isCurrent ? "current" : ""}`} key={asset.asset_id}>
                 <div className="alt-thumb" onClick={() => onPreview(asset)} role="button" tabIndex={0} onKeyDown={(event) => event.key === "Enter" && onPreview(asset)}>
-                  <img src={asset.thumb_url || asset.poster_url || asset.preview_url} alt={asset.title || asset.asset_id} loading="lazy" />
+                  {(() => {
+                    const thumbSrc = asset.poster_url || (!isVideoUrl(asset.thumb_url) ? asset.thumb_url : "");
+                    if (thumbSrc) {
+                      return <img src={thumbSrc} alt={asset.title || asset.asset_id} loading="lazy" />;
+                    }
+                    if (asset.kind === "video") {
+                      return <video src={asset.local_url || asset.preview_url || asset.thumb_url} preload="metadata" muted playsInline />;
+                    }
+                    return <img src={asset.thumb_url || asset.preview_url} alt={asset.title || asset.asset_id} loading="lazy" />;
+                  })()}
                   {asset.kind === "video" && !isOriginal(asset) ? <span className="sb-play small"><Play size={14} /></span> : null}
                   {asset.duration ? <span className="sb-duration">{clock(asset.duration)}</span> : null}
                   {isCurrent && <span className="alt-current-flag"><CheckCircle2 size={13} /> In use</span>}

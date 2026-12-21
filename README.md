@@ -64,11 +64,37 @@ Exports are prepared locally by default. YouTube upload is only attempted when
 you explicitly enable upload in the export screen and have configured OAuth;
 the default visibility is private.
 
+The storyboard includes an optional animated-illustration library for AI,
+hardware, cloud, security, robotics, consumer technology, business, and the
+Silicon Sutra robot mascot. Search or filter the catalogue, choose an
+animation/sequence and safe-area position, adjust scale, preview the scene, or
+regenerate a relevant illustration. Original transparent sticker frames are
+cached locally and composited by the existing FFmpeg renderer; no image
+generation API is required. Sticker-free scenes remain supported. Sticker
+placement adapts to portrait and landscape output, and QA checks enabled
+stickers for relevance, rendering, timing, placement, and caption overlap.
+
+The Create screen defaults to a four-video package: three distinct current-news
+Shorts (each capped at 60 seconds) and one longer multi-story roundup. Choose
+“1 video” to create a single video instead. While a project is running, use
+“Stop project” in the progress banner; the current operation finishes before
+the remaining pipeline is cancelled.
+
 For YouTube uploads, enable YouTube Data API v3 in a Google Cloud project, create
 an OAuth client for a desktop application, and save its downloaded JSON as
 `client_secret.json` in this folder. The first upload opens a browser to
 authorize the channel. Videos are private by default; change `YT_PRIVACY` only
 after reviewing your scripts and rendered output.
+
+The Export & Publish screen can also submit browser uploads to the selected
+Instagram, YouTube, and Rumble accounts. Select Google Chrome and install
+Playwright with `python -m pip install playwright`, or select Safari and install
+the project requirements. For Safari, run `safaridriver --enable` once, then
+enable Develop > Allow Remote Automation in Safari settings. On first use,
+sign in to each service in the selected browser when prompted. Clicking the
+upload button submits to every selected service. YouTube uses the selected
+privacy setting; Instagram and Rumble use the visibility and publishing
+settings of the signed-in accounts.
 
 ## Daily workflow
 

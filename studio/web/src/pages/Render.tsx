@@ -132,6 +132,31 @@ export default function Render({ project, projectId, refresh }: Ctx) {
     );
 
   if (!scenes.length) {
+    if (activeStatus) {
+      return (
+        <>
+          <SectionTitle
+            eyebrow="Step 06 · Automated production"
+            title="Render &amp; preview"
+            sub="Running the full pipeline automatically — Search, Research, Script, Visuals, Voice, Render & QA. No input needed until the preview is ready."
+          />
+          <Card className="voice-progress">
+            <div className="voice-progress-top">
+              <div className="voice-progress-title">
+                <Spinner size={16} />
+                {project.stage_message || "Running automated pipeline…"}
+              </div>
+              <div className="voice-progress-pct">{Math.round(Number(project.progress || 0))}%</div>
+            </div>
+            <Progress value={Number(project.progress || 0)} tone="cyan" />
+            <div className="voice-progress-msg">
+              Current stage: <strong>{titleCase(project.status)}</strong> · Once the master video finishes rendering, you can preview it right here or jump to Script, Storyboard, Voice, or Timeline to make changes.
+            </div>
+          </Card>
+          <BatchOutputLinks project={project} projectId={projectId} />
+        </>
+      );
+    }
     return (
       <Card className="stage-empty-card">
         <EmptyState
@@ -224,6 +249,8 @@ export default function Render({ project, projectId, refresh }: Ctx) {
           </div>
         </Card>
       )}
+
+      <BatchOutputLinks project={project} projectId={projectId} />
 
       <div className="render-grid">
         <div className="render-main">
@@ -540,9 +567,17 @@ export default function Render({ project, projectId, refresh }: Ctx) {
             <CardHead title="After a passing QA" icon={<Send size={17} />} />
             <p className="render-next-text">
               {qa?.status === "pass"
-                ? "The master passed every check. Prepare the platform-specific export, caption, hashtags, credits and metadata next."
+                ? "The master passed every check. Export it now, or jump to Script, Storyboard, Voice, or Timeline to adjust anything."
                 : "Once QA passes, export the master MP4 with title, caption, hashtags, attribution and source list."}
             </p>
+            {render && (
+              <div className="render-edit-links">
+                <Link to={`/projects/${projectId}/script`} className="chip">Edit Script</Link>
+                <Link to={`/projects/${projectId}/storyboard`} className="chip">Edit Storyboard</Link>
+                <Link to={`/projects/${projectId}/voice`} className="chip">Edit Voice</Link>
+                <Link to={`/projects/${projectId}/timeline`} className="chip">Edit Timeline</Link>
+              </div>
+            )}
             <Link to={`/projects/${projectId}/export`} className={`btn btn-block ${qa?.status === "fail" ? "btn-ghost" : "btn-primary"}`}>
               <Send size={15} />
               <span>Open Export &amp; Publish</span>
@@ -582,6 +617,31 @@ export default function Render({ project, projectId, refresh }: Ctx) {
         </Modal>
       )}
     </>
+  );
+}
+
+function BatchOutputLinks({ project, projectId }: { project: any; projectId: string }) {
+  const projectIds: string[] = project.video_pack === "default" ? project.batch_projects || [] : [];
+  if (!projectIds.length) return null;
+  const candidates: any[] = project.batch_candidates || [];
+  const shortIds = projectIds.filter((id) => id !== projectId);
+
+  return (
+    <Card>
+      <CardHead title="Video package" sub="Open each video to check its production status and preview." icon={<Clapperboard size={17} />} />
+      <div className="run-steps">
+        {shortIds.map((id, index) => (
+          <Link className="job-row" to={`/projects/${id}/render`} key={id}>
+            <span className="job-title">Short {index + 1} · {candidates[index]?.topic || "News story"}</span>
+            <ArrowRight size={15} />
+          </Link>
+        ))}
+        <Link className="job-row" to={`/projects/${projectId}/render`}>
+          <span className="job-title">Long roundup · {project.topic}</span>
+          <ArrowRight size={15} />
+        </Link>
+      </div>
+    </Card>
   );
 }
 
