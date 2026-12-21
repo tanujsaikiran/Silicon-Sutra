@@ -5,6 +5,25 @@ from studio import editorial
 
 
 class ScriptGenerationTests(unittest.TestCase):
+    def test_chart_data_requires_a_valid_source_reference(self):
+        raw = {
+            "narration": "Revenue rose from ten billion to twelve billion dollars.",
+            "primary_search_query": "revenue growth chart",
+            "alternative_search_queries": ["company revenue history", "annual revenue chart"],
+            "visual_type": "chart",
+            "chart_data": [{"label": "Revenue", "value": "$12B"}],
+        }
+
+        without_source = editorial.validate_scene(raw, {"sources": []}, 0)
+        with_source = editorial.validate_scene(
+            {**raw, "source_refs": ["S1"]},
+            {"sources": [{"id": "S1"}]},
+            0,
+        )
+
+        self.assertEqual(without_source["chart_data"], [])
+        self.assertEqual(with_source["chart_data"], [{"label": "Revenue", "value": "$12B"}])
+
     @staticmethod
     def _response(words_per_scene):
         narration = " ".join(f"word{index}" for index in range(words_per_scene))

@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
-from studio import jobs, qa, render_engine, server, visuals
+from studio import captions, editorial, jobs, qa, render_engine, server, visuals
 
 
 class StoryboardApprovalTests(unittest.TestCase):
@@ -139,6 +139,51 @@ class VisualRelevanceTests(unittest.TestCase):
 
 
 class CreativeQualityTests(unittest.TestCase):
+    def test_motion_uses_a_restrained_zoom_range(self):
+        zoom_in, _, _ = render_engine._motion_expr("slow_push", 180, True)
+        zoom_out, _, _ = render_engine._motion_expr("slow_pull", 180, False)
+
+        self.assertIn("1.02", zoom_in)
+        self.assertIn("1.08", zoom_in)
+        self.assertIn("1.08", zoom_out)
+        self.assertIn("1.02", zoom_out)
+
+    def test_chart_stats_are_animated_and_anchored_to_spoken_label(self):
+        scene = {
+            "scene_id": "s1",
+            "narration": "Orion revenue reached twelve billion dollars.",
+            "caption": "Revenue climbs",
+            "chapter": "THE NUMBERS",
+            "visual_type": "chart",
+            "source_refs": ["S1"],
+            "chart_data": [{"label": "Revenue", "value": "$12B"}],
+        }
+        words = [
+            {"word": "Orion", "start": 0.1, "end": 0.4},
+            {"word": "revenue", "start": 0.5, "end": 0.9},
+            {"word": "reached", "start": 1.0, "end": 1.3},
+            {"word": "twelve", "start": 1.4, "end": 1.8},
+            {"word": "billion", "start": 1.9, "end": 2.2},
+            {"word": "dollars.", "start": 2.3, "end": 2.7},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scene.ass"
+            captions.build_scene_ass(
+                scene,
+                words,
+                path=path,
+                width=1080,
+                height=1920,
+                duration=3.12,
+                portrait=True,
+            )
+            text = path.read_text(encoding="utf-8")
+
+        self.assertIn("Style: Stat", text)
+        self.assertIn("Revenue", text)
+        self.assertIn("$12B", text)
+        self.assertIn("0:00:00.38,0:00:02.80,Stat", text)
+
     def test_transition_plan_varies_repeated_scene_transitions(self):
         parts = [
             {"kind": "intro"},

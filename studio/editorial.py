@@ -848,7 +848,7 @@ def validate_scene(raw: dict[str, Any], research: dict[str, Any], index: int) ->
     source_ids = {source["id"] for source in research.get("sources") or []}
     refs = [str(ref) for ref in (raw.get("source_refs") or []) if str(ref) in source_ids]
     chart_data = []
-    if visual_type == "chart":
+    if visual_type == "chart" and refs:
         for point in raw.get("chart_data") or []:
             if isinstance(point, dict) and str(point.get("label") or "").strip() and str(point.get("value") or "").strip():
                 chart_data.append(

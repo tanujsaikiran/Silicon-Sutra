@@ -293,6 +293,7 @@ def build_scene_ass(
         f"Style: Kicker,{FONT_FAMILY},24,&H00EED322,&H00EED322,&H00101014,&H80000000,-1,0,0,0,100,100,1,0,1,2,1,7,60,60,60,1",
         f"Style: Headline,{FONT_FAMILY},{headline_size},&H00FFFFFF,&H00FFFFFF,&H00101014,&H90000000,-1,0,0,0,100,100,0,0,1,4,2,7,60,60,60,1",
         f"Style: Caption,{FONT_FAMILY},{caption_font_size},&H00FFFFFF,&H00FFFFFF,&H00101014,&H90000000,-1,0,0,0,100,100,0,0,1,6,2,2,60,60,60,1",
+        f"Style: Stat,{FONT_FAMILY},{42 if portrait else 30},&H00FFFFFF,&H00FFFFFF,&H00101014,&H90000000,-1,0,0,0,100,100,0,0,3,10,0,7,60,60,60,1",
         f"Style: Meta,{FONT_FAMILY},20,&H00C4A08E,&H00C4A08E,&H00101014,&H80000000,0,0,0,0,100,100,0,0,1,2,1,1,60,60,60,1",
         f"Style: Counter,{FONT_FAMILY},26,&H00FFFFFF,&H00FFFFFF,&H00101014,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,9,60,60,60,1",
         "",
@@ -354,6 +355,33 @@ def build_scene_ass(
             text = "\\N".join(lines)
             active_tag = f"{{\\an2\\pos({width // 2},{caption_y})\\fs{size}}}"
             add_event(start, end, "Caption", active_tag + text, layer=2)
+
+    chart_data = scene.get("chart_data") or []
+    if chart_data and scene.get("source_refs"):
+        spoken = {
+            re.sub(r"[^a-z0-9]", "", str(word.get("word") or "").casefold()): float(word.get("start") or 0.0)
+            for word in words
+        }
+        stat_y = int(height * (0.69 if portrait else 0.73))
+        stat_gap = 62 if portrait else 48
+        stat_size = 42 if portrait else 30
+        for stat_index, row in enumerate(chart_data[:3]):
+            if not isinstance(row, dict):
+                continue
+            label = _clean(row.get("label"))
+            value = _clean(row.get("value"))
+            if not label or not value:
+                continue
+            words_to_match = [
+                re.sub(r"[^a-z0-9]", "", token.casefold())
+                for token in f"{label} {value}".split()
+            ]
+            anchors = [spoken[token] for token in words_to_match if token in spoken]
+            start = max(0.0, min(anchors) - 0.12) if anchors else min(0.7 + stat_index * 0.45, duration * 0.35)
+            end = min(duration, max(start + 1.25, 2.8))
+            y = stat_y + stat_index * stat_gap
+            text = f"{{\\an7\\pos({margin},{y})\\fs{stat_size}\\fad(180,220)\\t(0,240,\\fscx104\\fscy104)}}{label.upper()}  {{\\c{CYAN}\\b1}}{value}{{\\c{WHITE}\\b0}}"
+            add_event(start, end, "Stat", text, layer=2)
 
     # Credits (a single quiet line at the bottom, clear of captions).
     credit_y = height - 82 if portrait else height - 58

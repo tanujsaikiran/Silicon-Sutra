@@ -108,23 +108,23 @@ def _ensure_global_assets(fps: int) -> dict[str, Path]:
 
 def _motion_expr(motion: str, frames: int, portrait: bool) -> tuple[str, str, str]:
     frames = max(1, frames)
-    zoom_in = "min(1.04+0.10*on/{n},1.14)".format(n=frames)
-    zoom_out = "max(1.14-0.10*on/{n},1.04)".format(n=frames)
+    zoom_in = "min(1.02+0.06*on/{n},1.08)".format(n=frames)
+    zoom_out = "max(1.08-0.06*on/{n},1.02)".format(n=frames)
     center_x = "iw/2-(iw/zoom/2)"
     center_y = "ih/2-(ih/zoom/2)"
     motion = motion or "slow_push"
     if motion == "slow_pull":
         return zoom_out, center_x, center_y
     if motion == "pan_left":
-        return "1.08", "(iw-iw/zoom)*(1-on/{n})".format(n=frames), center_y
+        return "1.04", "(iw-iw/zoom)*(1-on/{n})".format(n=frames), center_y
     if motion == "pan_right":
-        return "1.08", "(iw-iw/zoom)*(on/{n})".format(n=frames), center_y
+        return "1.04", "(iw-iw/zoom)*(on/{n})".format(n=frames), center_y
     if motion == "tilt_up":
-        return "1.08", center_x, "(ih-ih/zoom)*(1-on/{n})".format(n=frames)
+        return "1.04", center_x, "(ih-ih/zoom)*(1-on/{n})".format(n=frames)
     if motion == "tilt_down":
-        return "1.08", center_x, "(ih-ih/zoom)*(on/{n})".format(n=frames)
+        return "1.04", center_x, "(ih-ih/zoom)*(on/{n})".format(n=frames)
     if motion == "static":
-        return "1.03", center_x, center_y
+        return "1.01", center_x, center_y
     return zoom_in, center_x, center_y
 
 
