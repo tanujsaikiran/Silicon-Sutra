@@ -9,7 +9,7 @@ import wave
 from pathlib import Path
 
 
-SR = 22050
+SR = 48000
 
 
 def _write_wav(path: Path, samples: array.array) -> None:
@@ -28,8 +28,19 @@ def _lowpass_inplace(samples: list[float] | array.array, alpha: float = 0.08) ->
         samples[index] = state
 
 
+def _highpass_inplace(samples: list[float] | array.array, alpha: float = 0.99) -> None:
+    prev_x = 0.0
+    prev_y = 0.0
+    for index in range(len(samples)):
+        x = samples[index]
+        y = alpha * (prev_y + x - prev_x)
+        prev_x = x
+        prev_y = y
+        samples[index] = y
+
+
 def build_music(path: Path, duration: float) -> None:
-    """A warm, quiet ambient tech pad with smooth crossfaded chords and no aliasing."""
+    """A warm, quiet 48kHz ambient tech pad with smooth crossfaded chords and no aliasing."""
     n = max(1, int(duration * SR))
     out = array.array("f", bytes(4 * n))
     # D minor -> Bb major -> F major -> C major, soft airy voicings.
@@ -63,11 +74,11 @@ def build_music(path: Path, duration: float) -> None:
             value = 0.0
             for partial, freq in enumerate(freqs):
                 amp = 0.38 / (1.0 + partial * 0.55)
-                # Gentle detuned pair for warmth without mud.
+                # Gentle detuned pair + warm sub-octave for documentary bed depth.
                 value += (
                     math.sin(math.tau * freq * t)
                     + 0.35 * math.sin(math.tau * (freq * 1.003) * t)
-                    + 0.12 * math.sin(math.tau * (freq * 0.5) * t)
+                    + 0.14 * math.sin(math.tau * (freq * 0.5) * t)
                 ) * amp
             # Subtle slow pulse so the bed feels alive underneath voiceover.
             pulse = 0.88 + 0.12 * math.sin(math.tau * t / 4.0)
@@ -82,8 +93,9 @@ def build_music(path: Path, duration: float) -> None:
         out[i] *= w
         out[n - 1 - i] *= w
 
-    # Gentle low-pass to keep the voice frequency band completely clear.
-    _lowpass_inplace(out, alpha=0.14)
+    # Gentle high-pass + low-pass to remove sub-rumble and keep speech midrange clear.
+    _highpass_inplace(out, alpha=0.992)
+    _lowpass_inplace(out, alpha=0.075)
 
     peak = max(1e-5, max(abs(sample) for sample in out))
     scale = 0.25 / peak
@@ -93,8 +105,15 @@ def build_music(path: Path, duration: float) -> None:
     _write_wav(path, pcm)
 
 
-def build_sfx(path: Path, duration: float, boundaries: list[float]) -> None:
-    """Subtle, smooth air-whoosh transition cues at scene cuts."""
+def build_sfx(
+    path: Path,
+    duration: float,
+    boundaries: list[float],
+    *,
+    chapter_times: list[float] | None = None,
+    chart_times: list[float] | None = None,
+) -> None:
+    """Subtle air-whoosh transition cues, chapter chimes, and soft data-pop SFX."""
     n = max(1, int(duration * SR))
     out = array.array("f", bytes(4 * n))
     rng = random.Random(7)
@@ -109,11 +128,41 @@ def build_sfx(path: Path, duration: float, boundaries: list[float]) -> None:
         for index in range(start, end):
             pos = (index - start) / span
             env = math.sin(math.pi * pos) ** 1.8
-            # Filtered soft air sweep + gentle low thump.
-            alpha = 0.03 + 0.16 * pos
+            alpha = 0.02 + 0.08 * pos
             state += alpha * (rng.uniform(-1.0, 1.0) - state)
-            thump = math.sin(math.tau * (110.0 - 55.0 * pos) * (index - start) / SR) * (1.0 - pos)
-            out[index] += (state * 0.65 + thump * 0.28) * env
+            thump = math.sin(math.tau * (108.0 - 52.0 * pos) * (index - start) / SR) * (1.0 - pos)
+            out[index] += (state * 0.65 + thump * 0.26) * env
+
+    # Subtle harmonic chime at chapter introductions.
+    chime_len = int(0.85 * SR)
+    for moment in chapter_times or []:
+        if moment <= 0 or moment >= duration:
+            continue
+        start = int(moment * SR)
+        end = min(n, start + chime_len)
+        span = max(1, end - start)
+        for index in range(start, end):
+            pos = (index - start) / span
+            t = (index - start) / SR
+            env = min(1.0, pos * 18.0) * ((1.0 - pos) ** 2.2)
+            tone = 0.6 * math.sin(math.tau * 587.33 * t) + 0.4 * math.sin(math.tau * 880.0 * t)
+            out[index] += tone * env * 0.55
+
+    # Soft muted pop when animated charts/maps/diagrams enter.
+    pop_len = int(0.14 * SR)
+    for moment in chart_times or []:
+        if moment <= 0 or moment >= duration:
+            continue
+        start = int(moment * SR)
+        end = min(n, start + pop_len)
+        span = max(1, end - start)
+        for index in range(start, end):
+            pos = (index - start) / span
+            t = (index - start) / SR
+            env = math.sin(math.pi * pos) * (1.0 - pos * 0.5)
+            freq = 420.0 + 180.0 * pos
+            out[index] += math.sin(math.tau * freq * t) * env * 0.35
+
     peak = max(1e-5, max(abs(sample) for sample in out))
     scale = 0.42 / peak
     pcm = array.array("h", bytes(2 * n))

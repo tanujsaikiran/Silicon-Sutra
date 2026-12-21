@@ -663,6 +663,76 @@ def _creative_report(project: dict[str, Any], final_path: Path) -> dict[str, Any
                 balance_issues,
             )
 
+    # Transition variety across the rendered timeline.
+    timeline_transitions = (project.get("timeline") or {}).get("transitions") or []
+    transition_issues: list[dict[str, Any]] = []
+    if len(timeline_transitions) >= 2:
+        prev_type: str | None = None
+        for idx, item in enumerate(timeline_transitions, start=1):
+            cur_type = str((item or {}).get("type") or "")
+            if cur_type and cur_type != "none" and cur_type == prev_type:
+                transition_issues.append(
+                    _issue(
+                        "creative_editing",
+                        "creative_repeated_transition",
+                        WARN,
+                        f"Transition #{idx} repeats '{cur_type}' back-to-back; vary transitions for smoother pacing.",
+                    )
+                )
+            prev_type = cur_type
+        add(
+            "transition_variety",
+            "Transition variety",
+            _status(transition_issues),
+            f"{len(transition_issues)} repeated transition(s) detected"
+            if transition_issues
+            else f"All {len(timeline_transitions)} transition(s) vary across adjacent cuts",
+            transition_issues,
+        )
+    else:
+        add("transition_variety", "Transition variety", "skip", "Not enough timeline transitions to evaluate")
+
+    # Source attribution and licensing completeness for editorial output.
+    attr_issues: list[dict[str, Any]] = []
+    checked_assets = 0
+    for scene in scenes:
+        selected = (scene.get("visual") or {}).get("selected") or {}
+        if not selected:
+            continue
+        checked_assets += 1
+        attribution = selected.get("attribution") or {}
+        if not attribution.get("license") or not attribution.get("author"):
+            sid = str(scene.get("scene_id") or "?")
+            attr_issues.append(
+                _issue(
+                    "creative_attribution",
+                    "creative_missing_license_metadata",
+                    WARN,
+                    f"{sid}: selected visual is missing author or license attribution metadata.",
+                    sid,
+                )
+            )
+    add(
+        "media_attribution",
+        "Media licensing & attribution",
+        _status(attr_issues) if checked_assets else "skip",
+        f"{len(attr_issues)} scene(s) missing complete license/attribution metadata"
+        if attr_issues
+        else (f"All {checked_assets} selected visual(s) carry author and license metadata" if checked_assets else "No visuals to verify"),
+        attr_issues,
+    )
+
+    recommendations = []
+    seen_codes: set[str] = set()
+    for item in issues:
+        code = str(item.get("code") or "")
+        if code in seen_codes:
+            continue
+        seen_codes.add(code)
+        recommendations.append(str(item.get("message") or ""))
+        if len(recommendations) >= 6:
+            break
+
     warning_count = sum(issue["severity"] == WARN for issue in issues)
     fail_count = sum(issue["severity"] == FAIL for issue in issues)
     score = max(0, min(100, 100 - fail_count * 12 - warning_count * 3))
@@ -673,6 +743,7 @@ def _creative_report(project: dict[str, Any], final_path: Path) -> dict[str, Any
         "warn_count": warning_count,
         "checks": checks,
         "issues": issues,
+        "recommendations": recommendations,
         "generated_at": now_iso(),
     }
 

@@ -19,8 +19,28 @@ import voice as voice_module
 from studio import captions, graphics, store, visuals
 from studio.util import digest, probe, read_json, run, slug, word_count
 
-TRANSITION_SECONDS = {"fade": 0.28, "slide": 0.28, "none": 0.0}
+TRANSITION_SECONDS = {
+    "fade": 0.28,
+    "dissolve": 0.32,
+    "slide": 0.28,
+    "smoothleft": 0.34,
+    "smoothright": 0.34,
+    "wipeleft": 0.30,
+    "fadeblack": 0.42,
+    "none": 0.0,
+}
+XFADE_MAP = {
+    "fade": "fade",
+    "dissolve": "dissolve",
+    "slide": "slideleft",
+    "smoothleft": "smoothleft",
+    "smoothright": "smoothright",
+    "wipeleft": "wipeleft",
+    "fadeblack": "fadeblack",
+}
+_TRANSITION_CYCLE = ("slide", "smoothleft", "dissolve", "smoothright", "wipeleft")
 INTRO_SECONDS = 2.4
+CHAPTER_SECONDS = 1.6
 OUTRO_SECONDS = 2.8
 MUSIC_GAIN = 0.11
 SFX_GAIN = 0.16
@@ -36,27 +56,34 @@ def _dimensions(project: dict[str, Any]) -> tuple[int, int, bool]:
 
 
 def transition_plan(parts: list[dict[str, Any]], default: str) -> list[dict[str, Any]]:
-    """Resolve each incoming scene's edit while avoiding identical adjacent joins."""
+    """Resolve each incoming scene's edit while avoiding repetitive adjacent joins."""
     fallback = default if default in TRANSITION_SECONDS else "fade"
     plan: list[dict[str, Any]] = []
     previous: str | None = None
     repeated = 0
+    cycle_index = 0
     for part in parts[1:]:
-        requested = str(part.get("transition") or fallback)
-        if requested not in TRANSITION_SECONDS:
-            requested = fallback
-        if requested == "none":
+        if part.get("kind") == "chapter":
+            requested = "fadeblack"
             repeated = 0
-        elif requested == previous:
-            repeated += 1
-            if requested == "fade" and repeated >= 3:
-                requested = "slide"
-                repeated = 0
-            elif requested == "slide":
-                requested = "fade"
-                repeated = 0
         else:
-            repeated = 1
+            requested = str(part.get("transition") or fallback)
+            if requested not in TRANSITION_SECONDS:
+                requested = fallback
+            if requested == "none":
+                repeated = 0
+            elif requested == previous:
+                repeated += 1
+                if (requested == "fade" and repeated >= 3) or requested != "fade":
+                    for _ in range(len(_TRANSITION_CYCLE)):
+                        candidate = _TRANSITION_CYCLE[cycle_index % len(_TRANSITION_CYCLE)]
+                        cycle_index += 1
+                        if candidate != previous:
+                            requested = candidate
+                            break
+                    repeated = 0
+            else:
+                repeated = 1
         plan.append({"type": requested, "duration": TRANSITION_SECONDS[requested]})
         previous = requested
     return plan
@@ -108,21 +135,22 @@ def _ensure_global_assets(fps: int) -> dict[str, Path]:
 
 def _motion_expr(motion: str, frames: int, portrait: bool) -> tuple[str, str, str]:
     frames = max(1, frames)
-    zoom_in = "min(1.02+0.06*on/{n},1.08)".format(n=frames)
-    zoom_out = "max(1.08-0.06*on/{n},1.02)".format(n=frames)
+    ease = "(0.5-0.5*cos(PI*min(on/{n},1)))".format(n=frames)
+    zoom_in = "min(1.02+0.06*{e},1.08)".format(e=ease)
+    zoom_out = "max(1.08-0.06*{e},1.02)".format(e=ease)
     center_x = "iw/2-(iw/zoom/2)"
     center_y = "ih/2-(ih/zoom/2)"
     motion = motion or "slow_push"
     if motion == "slow_pull":
         return zoom_out, center_x, center_y
     if motion == "pan_left":
-        return "1.04", "(iw-iw/zoom)*(1-on/{n})".format(n=frames), center_y
+        return "1.04", "(iw-iw/zoom)*(1-{e})".format(e=ease), center_y
     if motion == "pan_right":
-        return "1.04", "(iw-iw/zoom)*(on/{n})".format(n=frames), center_y
+        return "1.04", "(iw-iw/zoom)*{e}".format(e=ease), center_y
     if motion == "tilt_up":
-        return "1.04", center_x, "(ih-ih/zoom)*(1-on/{n})".format(n=frames)
+        return "1.04", center_x, "(ih-ih/zoom)*(1-{e})".format(e=ease)
     if motion == "tilt_down":
-        return "1.04", center_x, "(ih-ih/zoom)*(on/{n})".format(n=frames)
+        return "1.04", center_x, "(ih-ih/zoom)*{e}".format(e=ease)
     if motion == "static":
         return "1.01", center_x, center_y
     return zoom_in, center_x, center_y
@@ -148,7 +176,9 @@ def _visual_chain(
         f"crop={width * 2}:{height * 2},"
         f"zoompan=z='{zoom}':x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps=30,"
         f"normalize=blackpt=black:whitept=white:smoothing=30:independence=0.15:strength=0.28,"
-        f"eq=contrast=1.04:saturation=1.06:brightness=-0.008,"
+        f"colorbalance=rs=-0.015:gs=-0.005:bs=0.024:rm=-0.005:bm=0.012,"
+        f"eq=contrast=1.05:saturation=1.06:brightness=-0.008,"
+        f"unsharp=5:5:0.42:5:5:0.0,"
         f"vignette=PI/5,setsar=1[{output_label}]"
     )
 
@@ -293,6 +323,28 @@ def _render_scene_part(
     if not asset_path:
         raise RenderError(f"{scene_id}: no usable visual asset")
     asset_kind = "video" if asset.get("kind") == "video" else "image"
+    # Render animated motion clips for original chart/map/diagram scenes.
+    visual_type = str(scene.get("visual_type") or "")
+    if asset.get("kind") == "graphic" and asset.get("provider") == "silicon_sutra" and visual_type in {"chart", "map", "motion_graphic"}:
+        anim_sig = digest(f"{scene_id}|{visual_type}|{width}x{height}|{duration:.2f}|anim-v1", 10)
+        anim_clip = parts_dir / f"anim_{scene_id}_{anim_sig}.mp4"
+        if not anim_clip.exists():
+            anim_dir = workdir / f"anim_{scene_id}"
+            if anim_dir.exists():
+                shutil.rmtree(anim_dir)
+            anim_duration = min(duration, 4.2)
+            if visual_type == "chart":
+                anim_frames = graphics.make_chart_frames(scene, anim_dir, width=width, height=height, fps=fps, duration=anim_duration)
+            elif visual_type == "map":
+                anim_frames = graphics.make_map_frames(scene, anim_dir, width=width, height=height, fps=fps, duration=anim_duration)
+            else:
+                anim_frames = graphics.make_diagram_frames(scene, anim_dir, width=width, height=height, fps=fps, duration=anim_duration)
+            if anim_frames:
+                _encode_frame_sequence(anim_frames, anim_dir, anim_clip, fps=fps, width=width, height=height)
+            shutil.rmtree(anim_dir, ignore_errors=True)
+        if anim_clip.exists():
+            asset_path = anim_clip
+            asset_kind = "video"
     asset = visuals.refresh_asset(asset)
     store.upsert_asset(asset)
 
@@ -343,7 +395,7 @@ def _render_scene_part(
 
     inputs: list[str] = []
     filters: list[str] = []
-    if split_second_path is not None and asset_kind == "video" and split_second_asset:
+    if split_second_path is not None and split_second_asset:
         second_kind = "video" if split_second_asset.get("kind") == "video" else "image"
         half_h = height // 2
         inputs += _visual_input(asset_path, asset_kind)
@@ -540,7 +592,7 @@ def _assemble(
         join_seconds = float(join.get("duration", TRANSITION_SECONDS[join_type]))
         offset = max(0.0, cumulative - elapsed_transitions - join_seconds)
         if join_seconds > 0:
-            xfade_name = "slideleft" if join_type == "slide" else "fade"
+            xfade_name = XFADE_MAP.get(join_type, "fade")
             filters.append(
                 f"[{prev_v}][nv{index}]xfade=transition={xfade_name}:duration={join_seconds}:offset={offset:.3f}[v{index}]"
             )
@@ -566,22 +618,26 @@ def _assemble(
     if music_index is not None and sfx_index is not None:
         filters.append(f"[{prev_a}]asplit=2[vsc][vmain]")
         filters.append(
-            f"[{music_index}:a]volume={MUSIC_GAIN},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[music]"
+            f"[{music_index}:a]highpass=f=85,volume={MUSIC_GAIN},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[music]"
         )
         filters.append(
-            f"[{sfx_index}:a]volume={SFX_GAIN},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[sfx]"
+            f"[{sfx_index}:a]highpass=f=90,volume={SFX_GAIN},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[sfx]"
         )
         filters.append(
-            "[music][vsc]sidechaincompress=threshold=0.045:ratio=5:attack=18:release=320[duck]"
+            "[music][vsc]sidechaincompress=threshold=0.04:ratio=6:attack=16:release=340[duck]"
         )
         filters.append("[vmain][duck][sfx]amix=inputs=3:duration=first:normalize=0[mix]")
         filters.append(
-            f"[mix]apad,atrim=0:{total_duration:.3f},loudnorm=I={lufs}:TP=-1.0:LRA=9,"
+            f"[mix]apad,atrim=0:{total_duration:.3f},"
+            f"afade=t=out:st={max(0.0, total_duration - 0.55):.3f}:d=0.55,"
+            f"loudnorm=I={lufs}:TP=-1.0:LRA=9,"
             f"aresample=48000,alimiter=limit=0.95[aout]"
         )
     else:
         filters.append(
-            f"[{prev_a}]apad,atrim=0:{total_duration:.3f},loudnorm=I={lufs}:TP=-1.0:LRA=9,"
+            f"[{prev_a}]apad,atrim=0:{total_duration:.3f},"
+            f"afade=t=out:st={max(0.0, total_duration - 0.55):.3f}:d=0.55,"
+            f"loudnorm=I={lufs}:TP=-1.0:LRA=9,"
             f"aresample=48000,alimiter=limit=0.95[aout]"
         )
 
@@ -599,13 +655,13 @@ def _assemble(
     run(command, timeout=1800)
 
 
-def _make_thumbnail(final: Path, project: dict[str, Any], output: Path, portrait: bool) -> None:
+def _make_thumbnail(final: Path, project: dict[str, Any], output: Path, portrait: bool, *, seek_seconds: float = 3.0) -> None:
     width, height = (1080, 1920) if portrait else (1280, 720)
     tmp_frame = output.parent / "thumb_frame.jpg"
     try:
         run(
             [
-                "ffmpeg", "-v", "error", "-y", "-ss", "3.0", "-i", str(final),
+                "ffmpeg", "-v", "error", "-y", "-ss", f"{max(0.5, seek_seconds):.2f}", "-i", str(final),
                 "-frames:v", "1", "-q:v", "2", str(tmp_frame),
             ],
             timeout=60,
@@ -650,14 +706,21 @@ def _make_thumbnail(final: Path, project: dict[str, Any], output: Path, portrait
     tmp_frame.unlink(missing_ok=True)
 
 
-def _build_audio_bed(total: float, boundaries: list[float], workdir: Path) -> tuple[Path | None, Path | None]:
+def _build_audio_bed(
+    total: float,
+    boundaries: list[float],
+    workdir: Path,
+    *,
+    chapter_times: list[float] | None = None,
+    chart_times: list[float] | None = None,
+) -> tuple[Path | None, Path | None]:
     settings = store.load_settings()
     if not settings.get("music_bed", config.MUSIC_BED) or total <= 6:
         return None, None
     music = workdir / "music.wav"
     sfx = workdir / "sfx.wav"
     audio_bed.build_music(music, total)
-    audio_bed.build_sfx(sfx, total, boundaries)
+    audio_bed.build_sfx(sfx, total, boundaries, chapter_times=chapter_times, chart_times=chart_times)
     return music, sfx
 
 
@@ -728,10 +791,28 @@ def render_project(
     report(72, "Building branded intro and outro")
     clips = _ensure_brand_clips(project, parts_dir, workdir, width, height, fps, portrait)
 
+    def _ensure_chapter_clip(title: str, chapter_idx: int) -> dict[str, Any]:
+        sig = digest(f"{title}|{chapter_idx}|{width}x{height}|ch-v1", 12)
+        output = parts_dir / f"chapter_{sig}.mp4"
+        if not output.exists():
+            folder = workdir / f"chapter_{sig}"
+            if folder.exists():
+                shutil.rmtree(folder)
+            frames = graphics.make_chapter_frames(
+                folder, title, chapter_index=chapter_idx,
+                width=width, height=height, fps=fps, duration=CHAPTER_SECONDS,
+                channel=config.CHANNEL_NAME,
+            )
+            _encode_frame_sequence(frames, folder, output, fps=fps, width=width, height=height)
+            shutil.rmtree(folder, ignore_errors=True)
+        return {"path": output, "duration": CHAPTER_SECONDS}
+
     # 3. Timeline + assembly parts
     sequence: list[dict[str, Any]] = []
     if clips.get("intro"):
         sequence.append({"kind": "intro", "scene_id": None, "path": clips["intro"]["path"], "duration": clips["intro"]["duration"]})
+    last_chapter: str | None = None
+    chapter_counter = 0
     for scene in scenes:
         part_rel = (scene.get("render") or {}).get("part")
         if not part_rel:
@@ -739,6 +820,22 @@ def render_project(
         part = project_dir / part_rel
         if not part.exists():
             raise RenderError(f"Rendered part missing on disk: {part_rel}")
+        chapter_name = str(scene.get("chapter") or "").strip()
+        if chapter_name and chapter_name.lower() != (last_chapter or "").lower() and len(scenes) >= 6:
+            chapter_counter += 1
+            if chapter_counter > 1:
+                ch_clip = _ensure_chapter_clip(chapter_name, chapter_counter)
+                sequence.append(
+                    {
+                        "kind": "chapter",
+                        "scene_id": None,
+                        "path": ch_clip["path"],
+                        "duration": ch_clip["duration"],
+                        "label": chapter_name,
+                        "transition": "fadeblack",
+                    }
+                )
+            last_chapter = chapter_name
         sequence.append(
             {
                 "kind": "scene",
@@ -746,6 +843,7 @@ def render_project(
                 "path": part,
                 "duration": float(scene["render"]["duration"]),
                 "transition": scene.get("transition"),
+                "visual_type": scene.get("visual_type"),
             }
         )
     if clips.get("outro"):
@@ -773,7 +871,7 @@ def render_project(
         start = max(0.0, cursor - join_duration) if position else 0.0
         end = start + item["duration"]
         kind = item["kind"]
-        label = captions_by_id.get(item.get("scene_id")) or ("Intro" if kind == "intro" else "Outro" if kind == "outro" else f"Scene {position}")
+        label = item.get("label") or captions_by_id.get(item.get("scene_id")) or ("Intro" if kind == "intro" else "Outro" if kind == "outro" else "Chapter" if kind == "chapter" else f"Scene {position}")
         if kind == "intro":
             intro_meta = {"start": round(start, 3), "end": round(end, 3), "duration": round(item["duration"], 3)}
         elif kind == "outro":
@@ -833,7 +931,28 @@ def render_project(
 
     # 4. Audio bed + final assembly
     report(78, "Mixing audio bed and assembling")
-    music, sfx = _build_audio_bed(total_duration, boundaries[1:], workdir)
+    chapter_times = [
+        round(float(item["start"]), 3)
+        for item in video_track
+        if item.get("kind") == "chapter"
+    ]
+    chart_scene_ids = {
+        scene.get("scene_id")
+        for scene in scenes
+        if scene.get("visual_type") in {"chart", "map", "motion_graphic"}
+    }
+    chart_times = [
+        round(float(item["start"]) + 0.18, 3)
+        for item in timeline_scenes
+        if item.get("scene_id") in chart_scene_ids
+    ]
+    music, sfx = _build_audio_bed(
+        total_duration,
+        boundaries[1:],
+        workdir,
+        chapter_times=chapter_times,
+        chart_times=chart_times,
+    )
     final = render_dir / "final.mp4"
     progress_png = global_assets["progress" if portrait else "progress_landscape"]
     _assemble(
@@ -853,7 +972,8 @@ def render_project(
     # 5. Thumbnail
     report(94, "Creating thumbnail")
     thumb = render_dir / "thumb.jpg"
-    _make_thumbnail(final, project, thumb, portrait)
+    first_scene_seek = (timeline_scenes[0]["start"] + 1.0) if timeline_scenes else 3.0
+    _make_thumbnail(final, project, thumb, portrait, seek_seconds=first_scene_seek)
 
     info = probe(final)
     actual_duration = round(float(info["duration"]), 3)

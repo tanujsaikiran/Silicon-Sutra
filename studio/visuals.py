@@ -476,8 +476,9 @@ def _generated_asset(
     *,
     fallback: bool = False,
 ) -> dict[str, Any]:
-    width = config.STUDIO_WIDTH
-    height = config.STUDIO_HEIGHT
+    portrait = project.get("format") != "long"
+    width = config.STUDIO_WIDTH if portrait else 1920
+    height = config.STUDIO_HEIGHT if portrait else 1080
     signature = digest(
         json.dumps(
             {
@@ -489,7 +490,9 @@ def _generated_asset(
                 "location": scene.get("location"),
                 "kind": kind,
                 "fallback": fallback,
-                "art_version": 2,
+                "width": width,
+                "height": height,
+                "art_version": 3,
             },
             sort_keys=True,
             ensure_ascii=False,
@@ -513,7 +516,7 @@ def _generated_asset(
                 "palette with cyan and small warm yellow accents, soft volumetric light, "
                 "clean composition with empty dark space for text, no text, no logos, "
                 "no real person likeness, no fake news photograph, no screenshots. "
-                "Vertical 9:16."
+                + ("Vertical 9:16." if portrait else "Widescreen 16:9.")
             )
             if gemini.generate_image(prompt, ai_path):
                 try:
@@ -919,10 +922,11 @@ def build_queries(scene: dict[str, Any], project: dict[str, Any] | None = None) 
     raw: list[str] = [str(scene.get("primary_search_query") or "")]
     scene_text = " ".join(
         str(scene.get(key) or "")
-        for key in ("narration", "visual_description", "caption", "primary_search_query")
+        for key in ("narration", "visual_description", "caption", "primary_search_query", "location")
     ).casefold()
     entities = (project or {}).get("research", {}).get("entities") or []
     matched_entities = []
+    entity_priority = {"product": 0, "company": 1, "person": 2, "organization": 3, "location": 4, "technology": 5}
     for entity in entities:
         if not isinstance(entity, dict):
             continue
@@ -930,25 +934,29 @@ def build_queries(scene: dict[str, Any], project: dict[str, Any] | None = None) 
         entity_type = str(entity.get("type") or "").lower()
         if (
             name
-            and entity_type in {"company", "product", "person", "technology", "organization"}
+            and entity_type in entity_priority
             and len(name) > 2
             and name.casefold() in scene_text
         ):
-            matched_entities.append((entity_type, name))
-    matched_entities.sort(key=lambda item: (item[0] == "technology", -len(item[1])))
+            matched_entities.append((entity_priority[entity_type], -len(name), name))
+    matched_entities.sort()
     if matched_entities and raw[0].strip():
-        raw.insert(0, f"{matched_entities[0][1]} {raw[0]}")
+        raw.insert(0, f"{matched_entities[0][2]} {raw[0]}")
     raw.extend(str(item) for item in scene.get("alternative_search_queries") or [])
     keyword_query = " ".join(str(item) for item in scene.get("keywords") or [] if str(item).strip())
     if keyword_query:
         raw.append(keyword_query)
+    if len(matched_entities) >= 2 and raw[0].strip():
+        secondary = matched_entities[1][2]
+        if secondary.lower() not in raw[0].lower():
+            raw.append(f"{secondary} {scene.get('primary_search_query') or ''}".strip())
     cleaned: list[str] = []
     for item in raw:
         value = re.sub(r"[^a-zA-Z0-9\s-]", " ", item or "")
         value = re.sub(r"\s+", " ", value).strip()
         if value and value.lower() not in {existing.lower() for existing in cleaned}:
             cleaned.append(value[:100])
-    return cleaned[:4]
+    return cleaned[:5]
 
 
 def _provider_order() -> list[str]:

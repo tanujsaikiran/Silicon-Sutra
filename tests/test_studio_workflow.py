@@ -501,5 +501,128 @@ class CreativeQualityTests(unittest.TestCase):
         self.assertIn("between 'The' and 'system'", rhythm["issues"][0]["message"])
 
 
+class QualitySprintTests(unittest.TestCase):
+    def test_generated_graphics_support_landscape_and_animated_sequences(self):
+        from studio import graphics
+
+        scene = {
+            "scene_id": "s1",
+            "caption": "2nm Node Ramp",
+            "keywords": ["TSMC", "EUV", "Wafer", "Yield"],
+            "location": "Hsinchu, Taiwan",
+            "chart_data": [
+                {"label": "2025", "value": "42%"},
+                {"label": "2026", "value": "78%"},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            chart_frames = graphics.make_chart_frames(scene, root / "chart", width=1920, height=1080, fps=30, duration=0.2)
+            map_frames = graphics.make_map_frames(scene, root / "map", width=1080, height=1920, fps=30, duration=0.2)
+            diag_frames = graphics.make_diagram_frames(scene, root / "diag", width=1080, height=1920, fps=30, duration=0.2)
+            chapter_frames = graphics.make_chapter_frames(root / "ch", "Supply Chain", chapter_index=2, width=1920, height=1080, fps=30, duration=0.2)
+            callout_path = graphics.make_callout_graphic(scene, root / "callout.png", width=1080, height=1920, label="Chip Node", title="2nm GAA")
+            self.assertGreaterEqual(len(chart_frames), 2)
+            self.assertGreaterEqual(len(map_frames), 2)
+            self.assertGreaterEqual(len(diag_frames), 2)
+            self.assertGreaterEqual(len(chapter_frames), 2)
+            with Image.open(chart_frames[0]) as img:
+                self.assertEqual(img.size, (1920, 1080))
+            with Image.open(callout_path) as img:
+                self.assertEqual(img.size, (1080, 1920))
+
+    def test_transition_plan_rotates_and_uses_fadeblack_for_chapters(self):
+        parts = [
+            {"kind": "intro"},
+            {"kind": "scene", "transition": "fade"},
+            {"kind": "scene", "transition": "fade"},
+            {"kind": "scene", "transition": "fade"},
+            {"kind": "chapter", "transition": "fadeblack"},
+            {"kind": "scene", "transition": "fade"},
+        ]
+        plan = render_engine.transition_plan(parts, "fade")
+        self.assertEqual(len(plan), 5)
+        self.assertEqual(plan[2]["type"], "slide")
+        self.assertEqual(plan[3]["type"], "fadeblack")
+
+    def test_visual_chain_includes_eased_motion_color_balance_and_unsharp(self):
+        zoom, x_expr, y_expr = render_engine._motion_expr("slow_push", 120, True)
+        self.assertIn("cos(", zoom)
+        chain = render_engine._visual_chain(0, "bg", 1080, 1920, 120, "pan_right")
+        self.assertIn("colorbalance=", chain)
+        self.assertIn("unsharp=", chain)
+        self.assertTrue(x_expr and y_expr)
+
+    def test_audio_bed_generates_48khz_music_and_sfx(self):
+        import wave
+        import audio_bed
+
+        with tempfile.TemporaryDirectory() as directory:
+            music = Path(directory) / "music.wav"
+            sfx = Path(directory) / "sfx.wav"
+            audio_bed.build_music(music, 1.0)
+            audio_bed.build_sfx(sfx, 2.0, [0.5, 1.2], chapter_times=[0.8], chart_times=[1.5])
+            with wave.open(str(music), "rb") as w:
+                self.assertEqual(w.getframerate(), 48000)
+            with wave.open(str(sfx), "rb") as w:
+                self.assertEqual(w.getframerate(), 48000)
+
+    def test_voice_prepare_tts_text_expands_units_and_symbols(self):
+        import voice
+
+        spoken = voice.prepare_tts_text("A 2nm chip at 5.4GHz uses 45TDP and cuts power by 30% — ₹12000.")
+        self.assertIn("2 nanometer", spoken)
+        self.assertIn("5.4 gigahertz", spoken)
+        self.assertIn("45 watts TDP", spoken)
+        self.assertIn("30 percent", spoken)
+        self.assertIn("rupees", spoken)
+
+    def test_build_queries_includes_location_entities(self):
+        project = {
+            "research": {
+                "entities": [
+                    {"name": "Taiwan", "type": "location"},
+                    {"name": "TSMC", "type": "company"},
+                ]
+            }
+        }
+        scene = {
+            "primary_search_query": "semiconductor fab exterior",
+            "alternative_search_queries": ["silicon wafer cleanroom", "chip factory aerial"],
+            "location": "Hsinchu, Taiwan",
+            "narration": "TSMC operates major fabs in Taiwan.",
+        }
+        queries = visuals.build_queries(scene, project)
+        self.assertEqual(queries[0], "TSMC semiconductor fab exterior")
+        self.assertTrue(any("Taiwan" in q for q in queries))
+
+    def test_creative_report_checks_transition_variety_and_attribution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = {
+                "id": "test-project",
+                "format": "long",
+                "timeline": {
+                    "transitions": [
+                        {"type": "fade", "duration": 0.28},
+                        {"type": "fade", "duration": 0.28},
+                    ]
+                },
+                "scenes": [
+                    {
+                        "scene_id": "s1",
+                        "visual": {"selected": {"asset_id": "a1", "kind": "video", "attribution": {}}},
+                    }
+                ],
+            }
+            with patch.object(qa.store, "project_dir", return_value=Path(directory)):
+                report = qa._creative_report(project, Path(directory) / "missing.mp4")
+
+        tr_check = next(c for c in report["checks"] if c["id"] == "transition_variety")
+        attr_check = next(c for c in report["checks"] if c["id"] == "media_attribution")
+        self.assertEqual(tr_check["status"], "warn")
+        self.assertEqual(attr_check["status"], "warn")
+        self.assertGreaterEqual(len(report["recommendations"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

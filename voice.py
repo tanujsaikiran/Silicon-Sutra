@@ -302,15 +302,36 @@ def _estimate_word_timings(words: list[str], duration: float) -> list[WordTiming
     return result
 
 
+_PRONUNCIATION_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"₹\s*(\d)"), r"\1 rupees "),
+    (re.compile(r"\b(\d+(?:\.\d+)?)\s*nm\b", re.I), r"\1 nanometer"),
+    (re.compile(r"\b(\d+(?:\.\d+)?)\s*GHz\b"), r"\1 gigahertz"),
+    (re.compile(r"\b(\d+(?:\.\d+)?)\s*MHz\b"), r"\1 megahertz"),
+    (re.compile(r"\b(\d+(?:\.\d+)?)\s*TDP\b"), r"\1 watts TDP"),
+    (re.compile(r"\b(\d+(?:\.\d+)?)\s*%"), r"\1 percent"),
+    (re.compile(r"\s*—\s*"), ", "),
+    (re.compile(r"\s{2,}"), " "),
+]
+
+
+def prepare_tts_text(text: str) -> str:
+    """Normalize symbols and tech units so narration sounds natural when spoken."""
+    spoken = str(text or "").strip()
+    for pattern, replacement in _PRONUNCIATION_REPLACEMENTS:
+        spoken = pattern.sub(replacement, spoken)
+    return spoken.strip()
+
+
 def _synth_xtts(
     text: str, destination: Path, speed: float, refs: list[Path]
 ) -> tuple[list[WordTiming], str]:
     model = _load_xtts()
     if model is None:
         raise VoiceError(_xtts_error or "XTTS is unavailable")
+    spoken = prepare_tts_text(text)
     try:
         model.tts_to_file(
-            text=text,
+            text=spoken,
             file_path=str(destination),
             speaker_wav=[str(path) for path in refs],
             language="en",
@@ -318,9 +339,7 @@ def _synth_xtts(
         )
     except Exception as exc:
         raise VoiceError(f"XTTS failed: {exc}") from exc
-    transcribed = _transcribe_words(destination)
-    words = _map_word_timings(_words(text), transcribed or [], _probe_duration(destination))
-    return words, "xtts"
+    return [], "xtts"
 
 
 def _cache_key(text: str, mode: str, refs: list[Path], speed: float) -> str:
