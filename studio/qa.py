@@ -23,6 +23,7 @@ from studio.util import now_iso, probe
 
 FAIL = "fail"
 WARN = "warn"
+MAX_CREATIVE_SCENE_SECONDS = 12.0
 
 
 def _issue(
@@ -323,10 +324,16 @@ def _creative_report(project: dict[str, Any], final_path: Path) -> dict[str, Any
             duration = 0.0
         if duration:
             durations.append(duration)
-            if duration > 18:
+            if duration > MAX_CREATIVE_SCENE_SECONDS:
                 sid = str(scene.get("scene_id") or "?")
                 pacing_issues.append(
-                    _issue("creative_pacing", "creative_long_scene", WARN, f"{sid}: scene runs {duration:.1f}s; consider a visual change before the narration ends.", sid)
+                    _issue(
+                        "creative_pacing",
+                        "creative_long_scene",
+                        WARN,
+                        f"{sid}: scene runs {duration:.1f}s; consider a visual change before the narration ends (target ≤{MAX_CREATIVE_SCENE_SECONDS:g}s).",
+                        sid,
+                    )
                 )
     avg_duration = sum(durations) / len(durations) if durations else 0.0
     add(

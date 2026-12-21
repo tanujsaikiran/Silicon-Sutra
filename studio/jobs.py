@@ -835,6 +835,12 @@ def export_job(
             "size": video_path.stat().st_size,
         },
         "qa": {"status": summary.get("status"), "score": summary.get("score")},
+        "creative_quality": summary.get("creative_report") or {
+            "status": "not_run",
+            "checks": [],
+            "summary": "Creative QA has not been run for this render.",
+        },
+        "creative_quality_file": "creative_quality.json",
         "sources": sources,
         "credits": list(credits.values()),
         "youtube_uploaded": False,
@@ -863,10 +869,15 @@ def export_job(
         except Exception as exc:  # noqa: BLE001 - surface upload failure to the UI
             raise RuntimeError(f"YouTube upload failed: {exc}") from exc
     (exports_dir / "metadata.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+    (exports_dir / "creative_quality.json").write_text(
+        json.dumps(metadata["creative_quality"], indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
     project_meta = {
         **metadata,
         "video_path": store.relative_path(video_path),
         "video_url": f"/api/projects/{project_id}/exports/{video_path.name}",
+        "creative_quality_url": f"/api/projects/{project_id}/exports/creative_quality.json",
     }
     def mutate(item: dict[str, Any]) -> None:
         item["export"] = project_meta

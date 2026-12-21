@@ -496,6 +496,10 @@ export default function Export({ project, projectId, refresh }: Ctx) {
                       <FileJson size={14} />
                       <span>metadata.json</span>
                     </a>
+                    <a href={exported.creative_quality_url || `/api/projects/${projectId}/exports/creative_quality.json`} className="btn btn-soft btn-sm" download>
+                      <ShieldCheck size={14} />
+                      <span>Creative QA</span>
+                    </a>
                     <CopyButton
                       text={JSON.stringify(exported, null, 2)}
                       label="Copy metadata JSON"
