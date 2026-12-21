@@ -97,6 +97,10 @@ gaps with unsupported claims. Review the source links and any on-screen
 callouts before publishing. Rendered scenes use an original dark editorial card
 with a concise headline, chapter label, context, optional source-backed metric,
 publisher attribution, narration captions, and subtle moving-footage crops.
+The Studio renderer also uses scene-aware fade/slide transitions, a restrained
+smoothed colour normalization pass, and smoother narration tails. Its separate
+creative QA report checks visual relevance and repetition, long static
+intervals, pacing, caption sizing, and estimated narration/music balance.
 The visual direction takes broad cues from editorial tech explainers rather than
 reproducing another creator's exact artwork or layout. The referenced Instagram
 reel videos could not be played during analysis, so their editing rhythm was not

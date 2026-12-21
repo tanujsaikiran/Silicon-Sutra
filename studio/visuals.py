@@ -957,6 +957,8 @@ def _candidate_assets(
     project: dict[str, Any],
     scene: dict[str, Any],
     portrait: bool,
+    *,
+    expanded: bool = False,
 ) -> list[dict[str, Any]]:
     visual_type = str(scene.get("visual_type") or "stock_video")
     kinds = ["video"] if visual_type == "stock_video" else ["image"]
@@ -975,7 +977,7 @@ def _candidate_assets(
                 continue
             if provider == "pexels" and not config.PEXELS_API_KEY:
                 continue
-            per_query = queries[:2] if kind == "video" else queries[:2]
+            per_query = queries[:3] if expanded else queries[:2]
             found_any = False
             for query in per_query:
                 try:
@@ -987,8 +989,8 @@ def _candidate_assets(
                     if asset["asset_id"] not in by_id:
                         by_id[asset["asset_id"]] = asset
                         found_any = True
-            # One extra query only when nothing was found yet.
-            if not found_any and len(queries) > 2:
+            # Search one more fallback only when the first two queries had no results.
+            if not expanded and not found_any and len(queries) > 2:
                 try:
                     for asset in _fetch_provider(provider, kind, queries[2], portrait):
                         by_id.setdefault(asset["asset_id"], asset)
@@ -1054,6 +1056,21 @@ def search_scene(
     candidates = _candidate_assets(project, scene, portrait)
     for asset in candidates:
         asset["score"] = _heuristic_score(asset, scene_for_score, portrait, used_ids, used_tags)
+    has_relevant_candidate = any(
+        asset["score"]["total"] >= min_score
+        and asset["score"].get("subject_match", True)
+        and asset["asset_id"] not in used_ids
+        for asset in candidates
+    )
+    if not has_relevant_candidate and len(queries) > 2:
+        # Spend extra provider requests only when the primary/first alternate
+        # failed the relevance bar; the remaining scene-specific fallbacks can
+        # then rescue the scene before it becomes an original-graphic fallback.
+        expanded = _candidate_assets(project, scene, portrait, expanded=True)
+        existing_ids = {asset["asset_id"] for asset in candidates}
+        candidates.extend(asset for asset in expanded if asset["asset_id"] not in existing_ids)
+        for asset in candidates:
+            asset["score"] = _heuristic_score(asset, scene_for_score, portrait, used_ids, used_tags)
     candidates.sort(key=lambda item: item["score"]["total"], reverse=True)
     top = candidates[:16]
 

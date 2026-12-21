@@ -1,10 +1,12 @@
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import HTTPException
 
-from studio import jobs, server, visuals
+from studio import jobs, qa, render_engine, server, visuals
 
 
 class StoryboardApprovalTests(unittest.TestCase):
@@ -85,6 +87,109 @@ class VisualRelevanceTests(unittest.TestCase):
         self.assertFalse(score["subject_match"])
         self.assertLess(score["total"], 45)
         self.assertIn("no core subject terms match the scene", score["reasons"])
+
+    def test_expanded_search_reaches_scene_specific_fallback_queries(self):
+        scene = {
+            "visual_type": "stock_video",
+            "primary_search_query": "chip factory",
+            "alternative_search_queries": ["wafer inspection", "semiconductor cleanroom"],
+            "keywords": ["chip", "wafer"],
+        }
+        calls = []
+
+        def fetch(_provider, _kind, query, _portrait):
+            calls.append(query)
+            return [{"asset_id": "first-result", "kind": "video", "provider": "local"}] if query == "chip factory" else []
+
+        with patch.object(visuals, "_provider_order", return_value=["local"]), patch.object(
+            visuals, "_fetch_provider", side_effect=fetch
+        ):
+            visuals._candidate_assets({}, scene, True)
+            initial_queries = list(calls)
+            calls.clear()
+            visuals._candidate_assets({}, scene, True, expanded=True)
+
+        self.assertEqual(initial_queries, ["chip factory", "wafer inspection"])
+        self.assertEqual(
+            calls,
+            ["chip factory", "wafer inspection", "semiconductor cleanroom"],
+        )
+
+
+class CreativeQualityTests(unittest.TestCase):
+    def test_transition_plan_varies_repeated_scene_transitions(self):
+        parts = [
+            {"kind": "intro"},
+            {"kind": "scene", "transition": "fade"},
+            {"kind": "scene", "transition": "fade"},
+            {"kind": "scene", "transition": "fade"},
+            {"kind": "scene", "transition": "none"},
+            {"kind": "scene", "transition": "fade"},
+        ]
+
+        plan = render_engine.transition_plan(parts, "fade")
+
+        self.assertEqual(
+            [item["type"] for item in plan],
+            ["fade", "fade", "slide", "none", "fade"],
+        )
+        self.assertEqual(
+            sum(item["duration"] for item in plan),
+            4 * render_engine.TRANSITION_SECONDS["fade"],
+        )
+
+    def test_freeze_segments_parse_ffmpeg_diagnostics(self):
+        with patch.object(
+            qa,
+            "_run_capture",
+            return_value=(
+                0,
+                "",
+                "lavfi.freezedetect.freeze_start: 4.000\n"
+                "lavfi.freezedetect.freeze_duration: 4.000\n"
+                "lavfi.freezedetect.freeze_end: 8.000\n",
+            ),
+        ):
+            segments, error = qa._freeze_segments(Path("final.mp4"))
+
+        self.assertEqual(error, "")
+        self.assertEqual(
+            segments,
+            [{"start": 4.0, "end": 8.0, "duration": 4.0}],
+        )
+
+    def test_creative_report_flags_repetitive_consecutive_visuals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = {
+                "id": "test-project",
+                "format": "reel",
+                "scenes": [
+                    {
+                        "scene_id": "s1",
+                        "visual": {
+                            "selected": {
+                                "asset_id": "factory-1",
+                                "title": "Semiconductor wafer factory production line machines",
+                            }
+                        },
+                    },
+                    {
+                        "scene_id": "s2",
+                        "visual": {
+                            "selected": {
+                                "asset_id": "factory-2",
+                                "title": "Semiconductor wafer factory production line equipment",
+                            }
+                        },
+                    },
+                ],
+            }
+            with patch.object(qa.store, "project_dir", return_value=Path(directory)):
+                report = qa._creative_report(project, Path(directory) / "missing.mp4")
+
+        diversity = next(check for check in report["checks"] if check["id"] == "visual_diversity")
+        self.assertEqual(diversity["status"], "warn")
+        self.assertEqual(diversity["issues"][0]["scene_id"], "s2")
 
 
 if __name__ == "__main__":

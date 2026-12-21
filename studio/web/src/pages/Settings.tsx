@@ -325,7 +325,7 @@ export default function Settings() {
               <div className="settings-row">
                 <div className="settings-row-label">
                   <strong>Scene transition</strong>
-                  <span>Intro and outro are always optional branded bookends.</span>
+                  <span>This is the fallback; scene intent can vary adjacent joins to avoid repeating the same transition.</span>
                 </div>
                 <Segmented
                   options={[

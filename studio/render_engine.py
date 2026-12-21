@@ -22,6 +22,8 @@ from studio.util import digest, probe, read_json, run, slug, word_count
 TRANSITION_SECONDS = {"fade": 0.28, "slide": 0.28, "none": 0.0}
 INTRO_SECONDS = 2.4
 OUTRO_SECONDS = 2.8
+MUSIC_GAIN = 0.11
+SFX_GAIN = 0.16
 
 
 class RenderError(RuntimeError):
@@ -31,6 +33,33 @@ class RenderError(RuntimeError):
 def _dimensions(project: dict[str, Any]) -> tuple[int, int, bool]:
     portrait = project.get("format") != "long"
     return (config.STUDIO_WIDTH, config.STUDIO_HEIGHT, True) if portrait else (1920, 1080, False)
+
+
+def transition_plan(parts: list[dict[str, Any]], default: str) -> list[dict[str, Any]]:
+    """Resolve each incoming scene's edit while avoiding identical adjacent joins."""
+    fallback = default if default in TRANSITION_SECONDS else "fade"
+    plan: list[dict[str, Any]] = []
+    previous: str | None = None
+    repeated = 0
+    for part in parts[1:]:
+        requested = str(part.get("transition") or fallback)
+        if requested not in TRANSITION_SECONDS:
+            requested = fallback
+        if requested == "none":
+            repeated = 0
+        elif requested == previous:
+            repeated += 1
+            if requested == "fade" and repeated >= 3:
+                requested = "slide"
+                repeated = 0
+            elif requested == "slide":
+                requested = "fade"
+                repeated = 0
+        else:
+            repeated = 1
+        plan.append({"type": requested, "duration": TRANSITION_SECONDS[requested]})
+        previous = requested
+    return plan
 
 
 def _filter_path(path: Path) -> str:
@@ -118,7 +147,8 @@ def _visual_chain(
         f"[{input_index}:v]scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase:flags=lanczos,"
         f"crop={width * 2}:{height * 2},"
         f"zoompan=z='{zoom}':x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps=30,"
-        f"eq=contrast=1.06:saturation=1.08:brightness=-0.012,"
+        f"normalize=blackpt=black:whitept=white:smoothing=30:independence=0.15:strength=0.28,"
+        f"eq=contrast=1.04:saturation=1.06:brightness=-0.008,"
         f"vignette=PI/5,setsar=1[{output_label}]"
     )
 
@@ -324,7 +354,8 @@ def _render_scene_part(
         f"equalizer=f=220:t=q:w=1:g=-1.0,equalizer=f=3400:t=q:w=1:g=1.8,"
         f"acompressor=threshold=-20dB:ratio=2.6:attack=6:release=80,"
         f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        f"apad,atrim=0:{duration:.4f}[a]"
+        f"afade=t=in:st=0:d=0.04,apad,atrim=0:{duration:.4f},"
+        f"afade=t=out:st={max(0.0, duration - 0.18):.4f}:d=0.18[a]"
     )
     filters.append(f"[bg][{overlay_idx}:v]overlay=0:0:shortest=1[graded]")
     filters.append(f"[graded][{brand_idx}:v]overlay=0:0:shortest=1[branded]")
@@ -446,13 +477,16 @@ def _assemble(
     sfx: Path | None,
     progress_png: Path,
     total_duration: float,
+    transitions: list[dict[str, Any]] | None = None,
 ) -> None:
     count = len(parts)
     if count == 0:
         raise RenderError("Nothing to assemble")
     transition = transition if transition in TRANSITION_SECONDS else "fade"
-    transition_seconds = TRANSITION_SECONDS[transition]
-    xfade_name = "slideleft" if transition == "slide" else "fade"
+    join_plan = transitions or [
+        {"type": transition, "duration": TRANSITION_SECONDS[transition]}
+        for _ in range(max(0, count - 1))
+    ]
     inputs: list[str] = []
     for part in parts:
         inputs += ["-i", str(part["path"])]
@@ -476,21 +510,27 @@ def _assemble(
         filters.append(f"[{index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[na{index}]")
 
     cumulative = parts[0]["duration"]
+    elapsed_transitions = 0.0
     prev_v = "nv0"
     prev_a = "na0"
     for index in range(1, count):
-        offset = max(0.0, cumulative - transition_seconds * index)
-        if transition_seconds > 0:
+        join = join_plan[index - 1] if index - 1 < len(join_plan) else {"type": transition, "duration": TRANSITION_SECONDS[transition]}
+        join_type = join["type"] if join.get("type") in TRANSITION_SECONDS else transition
+        join_seconds = float(join.get("duration", TRANSITION_SECONDS[join_type]))
+        offset = max(0.0, cumulative - elapsed_transitions - join_seconds)
+        if join_seconds > 0:
+            xfade_name = "slideleft" if join_type == "slide" else "fade"
             filters.append(
-                f"[{prev_v}][nv{index}]xfade=transition={xfade_name}:duration={transition_seconds}:offset={offset:.3f}[v{index}]"
+                f"[{prev_v}][nv{index}]xfade=transition={xfade_name}:duration={join_seconds}:offset={offset:.3f}[v{index}]"
             )
-            filters.append(f"[{prev_a}][na{index}]acrossfade=d={transition_seconds}:c1=tri:c2=tri[a{index}]")
+            filters.append(f"[{prev_a}][na{index}]acrossfade=d={join_seconds}:c1=tri:c2=tri[a{index}]")
             prev_v, prev_a = f"v{index}", f"a{index}"
         else:
             filters.append(f"[{prev_v}][nv{index}]concat=n=2:v=1:a=0[v{index}]")
             filters.append(f"[{prev_a}][na{index}]concat=n=2:v=0:a=1[a{index}]")
             prev_v, prev_a = f"v{index}", f"a{index}"
         cumulative += parts[index]["duration"]
+        elapsed_transitions += join_seconds
 
     video_tail = (
         f"[{prev_v}]fps={fps},format=yuv420p,"
@@ -505,10 +545,10 @@ def _assemble(
     if music_index is not None and sfx_index is not None:
         filters.append(f"[{prev_a}]asplit=2[vsc][vmain]")
         filters.append(
-            f"[{music_index}:a]volume=0.11,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[music]"
+            f"[{music_index}:a]volume={MUSIC_GAIN},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[music]"
         )
         filters.append(
-            f"[{sfx_index}:a]volume=0.16,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[sfx]"
+            f"[{sfx_index}:a]volume={SFX_GAIN},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[sfx]"
         )
         filters.append(
             "[music][vsc]sidechaincompress=threshold=0.045:ratio=5:attack=18:release=320[duck]"
@@ -684,14 +724,17 @@ def render_project(
                 "scene_id": scene["scene_id"],
                 "path": part,
                 "duration": float(scene["render"]["duration"]),
+                "transition": scene.get("transition"),
             }
         )
     if clips.get("outro"):
         sequence.append({"kind": "outro", "scene_id": None, "path": clips["outro"]["path"], "duration": clips["outro"]["duration"]})
 
     transition = str(store.load_settings().get("transition") or config.STUDIO_TRANSITION)
+    transitions = transition_plan(sequence, transition)
+    total_transition_seconds = sum(float(item["duration"]) for item in transitions)
     transition_seconds = TRANSITION_SECONDS.get(transition, 0.28)
-    total_duration = sum(item["duration"] for item in sequence) - transition_seconds * max(0, len(sequence) - 1)
+    total_duration = sum(item["duration"] for item in sequence) - total_transition_seconds
     total_duration = round(total_duration, 3)
 
     # Timeline (informational, stored for the UI).
@@ -704,7 +747,9 @@ def render_project(
     outro_meta = None
     captions_by_id = {scene.get("scene_id"): scene.get("caption") for scene in scenes}
     for position, item in enumerate(sequence):
-        start = max(0.0, cursor - transition_seconds) if position else 0.0
+        join = transitions[position - 1] if position else {"type": "none", "duration": 0.0}
+        join_duration = float(join["duration"])
+        start = max(0.0, cursor - join_duration) if position else 0.0
         end = start + item["duration"]
         kind = item["kind"]
         label = captions_by_id.get(item.get("scene_id")) or ("Intro" if kind == "intro" else "Outro" if kind == "outro" else f"Scene {position}")
@@ -734,6 +779,7 @@ def render_project(
                 "end": round(end, 3),
                 "duration": round(item["duration"], 3),
                 "label": label,
+                "transition_in": join["type"],
             }
         )
         audio_track.append(
@@ -759,6 +805,7 @@ def render_project(
         "total_duration": total_duration,
         "transition": transition,
         "transition_seconds": transition_seconds,
+        "transitions": transitions,
         "tracks": {"video": video_track, "audio": audio_track},
     }
     store.update_project(project_id, lambda item: item.update({"timeline": timeline, "scenes": scenes}))
@@ -779,6 +826,7 @@ def render_project(
         sfx=sfx,
         progress_png=progress_png,
         total_duration=total_duration,
+        transitions=transitions,
     )
 
     # 5. Thumbnail
@@ -802,6 +850,12 @@ def render_project(
         "status": "done",
         "rendered_at": time.time(),
         "voice_engine": (scenes[0].get("voice") or {}).get("engine") if scenes else None,
+        "audio_mix": {
+            "music_enabled": music is not None,
+            "music_gain": MUSIC_GAIN if music is not None else 0.0,
+            "duck_ratio": 5.0 if music is not None else 0.0,
+            "limiter_peak": 0.95,
+        },
     }
     store.update_project(
         project_id,
