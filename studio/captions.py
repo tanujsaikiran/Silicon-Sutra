@@ -18,6 +18,7 @@ BOLD_FONT = FONT_DIR / "Inter-Bold.ttf"
 SEMI_FONT = FONT_DIR / "Inter-SemiBold.ttf"
 MEDIUM_FONT = FONT_DIR / "Inter-Medium.ttf"
 FONT_FAMILY = "Inter"
+DISPLAY_FONT_FAMILY = "Space Grotesk" if (FONT_DIR / "SpaceGrotesk-Bold.ttf").exists() else FONT_FAMILY
 
 WHITE = "&H00FFFFFF&"
 YELLOW = "&H0026D4FF&"   # ASS colours are BGR: #FFD426
@@ -291,9 +292,9 @@ def build_scene_ass(
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Kicker,{FONT_FAMILY},24,&H00EED322,&H00EED322,&H00101014,&H80000000,-1,0,0,0,100,100,1,0,1,2,1,7,60,60,60,1",
-        f"Style: Headline,{FONT_FAMILY},{headline_size},&H00FFFFFF,&H00FFFFFF,&H00101014,&H90000000,-1,0,0,0,100,100,0,0,1,4,2,7,60,60,60,1",
-        f"Style: Caption,{FONT_FAMILY},{caption_font_size},&H00FFFFFF,&H00FFFFFF,&H00101014,&H90000000,-1,0,0,0,100,100,0,0,1,6,2,2,60,60,60,1",
-        f"Style: Stat,{FONT_FAMILY},{42 if portrait else 30},&H00FFFFFF,&H00FFFFFF,&H00101014,&H90000000,-1,0,0,0,100,100,0,0,3,10,0,7,60,60,60,1",
+        f"Style: Headline,{DISPLAY_FONT_FAMILY},{headline_size},&H00FFFFFF,&H00FFFFFF,&H00101014,&H90000000,-1,0,0,0,100,100,0,0,1,4,2,7,60,60,60,1",
+        f"Style: Caption,{FONT_FAMILY},{caption_font_size},&H00FFFFFF,&H00FFFFFF,&H00101014,&H90000000,-1,0,0,0,100,100,0,0,1,{5 if portrait else 4},2,2,60,60,60,1",
+        f"Style: Stat,{DISPLAY_FONT_FAMILY},{42 if portrait else 30},&H00FFFFFF,&H00FFFFFF,&H00101014,&H90000000,-1,0,0,0,100,100,0,0,3,10,0,7,60,60,60,1",
         f"Style: LowerThird,{FONT_FAMILY},{30 if portrait else 24},&H00FFFFFF,&H00FFFFFF,&H00101014,&HE6101014,-1,0,0,0,100,100,0,0,3,14,0,7,60,60,60,1",
         f"Style: Meta,{FONT_FAMILY},20,&H00C4A08E,&H00C4A08E,&H00101014,&H80000000,0,0,0,0,100,100,0,0,1,2,1,1,60,60,60,1",
         f"Style: Counter,{FONT_FAMILY},26,&H00FFFFFF,&H00FFFFFF,&H00101014,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,9,60,60,60,1",
@@ -328,20 +329,23 @@ def build_scene_ass(
     )
 
     lower_third = scene.get("editorial_lower_third")
+    has_lower_third = False
     if isinstance(lower_third, dict):
         lower_label = _clean(lower_third.get("label")).upper()[:28]
         lower_title = _clean(lower_third.get("title"))[:64]
         if lower_label and lower_title:
+            has_lower_third = True
             title_size = 36 if portrait else 28
             while title_size > (24 if portrait else 20) and _measure(lower_title, title_size) > max_text_width - 36:
                 title_size -= 2
-            lower_y = int(height * (0.665 if portrait else 0.735))
+            lower_y = int(height * (0.63 if portrait else 0.72))
+            lower_end = min(max(0.9, duration - 0.22), 4.8)
             lower_text = (
                 f"{{\\an7\\move({margin - 18},{lower_y},{margin},{lower_y},0,320)\\fad(180,220)}}"
                 f"{{\\fs{18 if portrait else 15}\\c{CYAN}\\b1}}{lower_label}"
                 f"\\N{{\\fs{title_size}\\c{WHITE}}}{lower_title}"
             )
-            add_event(0.35, min(duration, 4.8), "LowerThird", lower_text, layer=1)
+            add_event(0.35, min(duration, lower_end), "LowerThird", lower_text, layer=1)
 
     # Captions: one event per spoken word, active word highlighted.
     if layouts:
@@ -379,7 +383,7 @@ def build_scene_ass(
             re.sub(r"[^a-z0-9]", "", str(word.get("word") or "").casefold()): float(word.get("start") or 0.0)
             for word in words
         }
-        stat_y = int(height * (0.69 if portrait else 0.73))
+        stat_y = int(height * ((0.725 if has_lower_third else 0.69) if portrait else (0.60 if has_lower_third else 0.73)))
         stat_gap = 62 if portrait else 48
         stat_size = 42 if portrait else 30
         for stat_index, row in enumerate(chart_data[:3]):
